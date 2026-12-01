@@ -3,7 +3,7 @@
 **Run your own copy of an Xbox Series title natively on Windows, tuned for AMD Radeon RX 9000 (RDNA 4) cards.**
 Pick your profile: **Series S** for smoothness, **Series X** for detail, both with **AMD FSR 4** and **2x frame generation**.
 
-`#VIctory` `#RDNA4` `#Radeon` `#RX9060XT` `#RX9070XT` `#FSR4` `#FrameGeneration` `#DirectX12` `#XboxSeries` `#Compatibility` `#Rust`
+`#VIctory` `#RDNA4` `#Radeon` `#RX9070XT` `#FSR4` `#FrameGeneration` `#DirectX12` `#XboxSeries` `#Compatibility` `#Rust`
 
 > **This repository contains no game files, code or assets.** You must own the game and use **your own dump** of it.
 > This project is not affiliated with or endorsed by the game's developer or publisher, by Microsoft, or by AMD.
