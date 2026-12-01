@@ -91,6 +91,47 @@ Every setting the launcher uses is in `scripts\rdna4\Play-RDNA4.ps1`, with a com
 
 **Turning things off:** frame generation `VICTORY_FRAMEGEN = '0'`; borderless `VICTORY_BORDERLESS = '0'`; the shader fix `VICTORY_SIZE_HANDLE=0`.
 
+## Why it can't run faster (yet)
+
+A higher-end GPU or a lower resolution helps less than you might expect. These are the limits measured on the test PC above, in order of how much they cost.
+
+**1. The console shares one pool of memory; a PC has two.**
+On the Xbox, the CPU and GPU read and write the same memory. On a PC, system RAM and the graphics card's VRAM are separate, so the layer keeps a copy of the game's memory on the card and has to notice and copy every change, every frame. Measured per frame:
+- about 20 ms preparing submissions, including about 790 small copies (40–65 MB);
+- 13 ms asking Windows which memory pages were written (`GetWriteWatch`), plus 4 ms changing page protections;
+- 20–66 MB read back from the card for the CPU.
+
+A console game does none of this. It's the single biggest cost and the main reason the layer is "emulating" rather than "porting". The renderer patches (`VICTORY_PORT_*`) remove some of it.
+
+**2. One thread feeds the GPU, and the GPU waits for it.**
+All of that preparation runs in order on one thread before each batch of GPU work. While it runs, the graphics card sits idle for 9–12 ms of every ~48 ms frame. Radeon GPU Profiler reports the game as **CPU-bound**, with the GPU idle about 25 % of the time. A faster CPU core helps; more cores help little.
+
+**3. Lowering the resolution barely helps.**
+FSR 4 Performance (1920×1080 internal) was only about 8 % faster than Balanced. The GPU spends most of its ~39 ms per frame on work that doesn't shrink with resolution, and translated console shaders are less efficient than native PC ones. One of them went from 10,900 instructions to 121,000 on RDNA 4, and emulating the console's math rules adds about 20 % to most heavy shaders.
+
+**4. RAM: 32 GB is the minimum, not a comfortable amount.**
+The layer and the game together use about 30 GB of private memory: the game's own memory plus the host copies of it. On a 32 GB PC that leaves about 4 GB free, so Windows pages memory in and out (15,000–60,000 soft page faults a second). Before a leak was fixed, a long session grew past 40 GB and fell from 20 to 13 fps. With 64 GB this pressure disappears.
+
+**5. VRAM: the budget is smaller than the card.**
+On a 16 GB card Windows gives the game about 14.8 GB. Textures, render targets and buffer copies used 13.4 GB in play. The launcher caps textures at 93 % of the budget, because going over makes Windows move memory to system RAM, which stutters badly.
+
+**6. Streaming new areas costs CPU time (stutter when turning or moving).**
+When the game loads a new area, it maps freshly loaded memory into the GPU's view, often thousands of 64 KB pages a second. Each one is a separate Windows call (0.1–0.4 ms), and they queue on one lock in the Windows kernel. Hitches of 300–500 ms traced to exactly this call. More threads made it worse (each call became about 7× slower from lock contention). Windows' **Memory integrity** setting (Core isolation) makes these calls slower, which is why it was off on the test PC. Series S streams far less than Series X, which is the main reason it is smoother.
+
+**7. Objects pop in or vanish for a moment.**
+The game streams detailed models and textures later than on the console, which has hardware decompression and a much faster path from disk to memory. Measured: textures waiting for their data took 1.6–3 s on average, almost all of it the game's own streaming. Checking more often on the layer's side made no visible difference.
+
+**8. Ray tracing is off.**
+The game ray-traces its indirect light and reflections. Turning it on (`VICTORY_BVH_BUILDER=1`) halved the frame rate (about 12 fps real, 24 shown on Series S). Without it, a stand-in estimate lights interiors, and reflections on metal, wet floors and windows are missing or wrong.
+
+**9. Frame generation stops at 2x.**
+AMD's FidelityFX SDK generates exactly one frame between two real ones. AMD's driver frame generation (AFMF) switches itself off when a game already uses frame generation, so it doesn't stack to 3x or 4x. Generated frames also don't lower input latency; that follows the real frame rate (about 25 fps on Series S 1440p).
+
+**10. The first run after an update stutters.**
+Every shader combination (pipeline) is compiled by the AMD driver the first time it's needed, which stalls that frame. After a build or driver update, run the launcher with `-Warm` once: it built all 91,000+ pipelines in about 8 minutes on the test PC.
+
+**What would help most:** more RAM (64 GB), a CPU with faster single cores, and future work that "ports" more of the renderer so fewer per-frame copies are needed. A faster GPU on its own helps the least.
+
 ## Known issues
 
 - **Objects pop in or briefly vanish** when you approach them, then come back. The title streams the detailed model later than on console. The layer's own pickup was ruled out as the cause; it is the title's streaming.
