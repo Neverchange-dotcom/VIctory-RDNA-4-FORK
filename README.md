@@ -61,7 +61,7 @@ Figures are from the test PC below, playing in the open world. Series X has more
 
 ```powershell
 # 1. Get the source
-git clone https://github.com/<you>/VIctory-RDNA-4-FORK
+git clone https://github.com/Neverchange-dotcom/VIctory-RDNA-4-FORK
 cd VIctory-RDNA-4-FORK
 
 # 2. Configure: copy the example and set the paths to YOUR game copy (outside this folder)
