@@ -70,7 +70,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 93 => SPARE_KEPT,
         _ => SPARE,
     }
 }
@@ -78,7 +78,7 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// Milliseconds until a piece given back is used again. (It was three
 /// frames, a tenth of a second while the title shows a loading screen at 30
 /// a second, with up to 18 submissions in the air.)
-const REST: u64 = 2500;
+const REST: u64 = 1000;
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -140,12 +140,37 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+    /// The range to take `len` bytes at a multiple of `align` from: the
+    /// lowest that fits, or (`tight`) the smallest that fits (the lowest of
+    /// those), which keeps the long ranges whole for long pieces.
+    fn find(&self, len: u64, align: u64, tight: bool) -> Option<(u64, u64, u64)> {
+        let fits = |(&start, &size): (&u64, &u64)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
-        })?;
+        };
+        if !tight {
+            return self.0.iter().find_map(fits);
+        }
+        let mut best: Option<(u64, u64, u64)> = None;
+        for found in self.0.iter().filter_map(fits) {
+            if best.is_none_or(|b| found.1 < b.1) {
+                best = Some(found);
+                if found.1 == len {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    /// The lowest place for `len` bytes at a multiple of `align`.
+    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        self.take_from(len, align, false)
+    }
+
+    /// [`Ranges::take`], or with `tight` from the smallest range that fits.
+    fn take_from(&mut self, len: u64, align: u64, tight: bool) -> Option<u64> {
+        let (start, size, at) = self.find(len, align, tight)?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -185,6 +210,8 @@ pub(crate) struct Piece {
 struct Block<B> {
     memory: B,
     free: Ranges,
+    /// The bytes of `free`'s ranges.
+    free_bytes: u64,
     /// The end of the highest piece ever taken: above it the memory is as
     /// it was made (zeros).
     used_to: u64,
@@ -206,11 +233,14 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// Pieces are cut from the fullest block they fit in ([`pack_tight`]),
+    /// else from the first.
+    tight: bool,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, tight: false }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -236,13 +266,38 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
+        if self.tight {
+            // The fullest ripe block the piece fits in, and in it the
+            // smallest range: the emptier blocks drain and go, where pieces
+            // taken from the first block with room left the holes of the
+            // pieces let go spread over all of them (1.7 GB of the card in
+            // blocks, free, on average over a play of 26 minutes, 2.5 GB at
+            // its end, with the card over its budget).
+            let mut best: Option<(u64, usize)> = None;
+            for (i, block) in self.blocks.iter().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && block.free_bytes >= len
+                    && best.is_none_or(|(free, _)| block.free_bytes < free)
+                    && block.free.find(len, align, false).is_some()
+                {
+                    best = Some((block.free_bytes, i));
+                }
+            }
+            if let Some((_, i)) = best
+                && let Some(start) = self.blocks[i].as_mut().and_then(|b| b.free.take_from(len, align, true))
             {
                 found = Some((i, start));
-                break;
+            }
+        } else {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -275,6 +330,7 @@ impl<B: Clone> Pool<B> {
             }
         }
         let block = self.blocks[i].as_mut()?;
+        block.free_bytes = block.free_bytes.saturating_sub(len);
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
@@ -302,7 +358,8 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] =
+            Some(Block { memory, free: Ranges::new(BLOCK), free_bytes: BLOCK, used_to: 0, made, since: crate::host::now_ms() });
         i
     }
 
@@ -326,6 +383,7 @@ impl<B: Clone> Pool<B> {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
+                block.free_bytes = (block.free_bytes + piece.len).min(BLOCK);
                 any |= block.free.whole(BLOCK);
             }
         }
@@ -370,6 +428,36 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+/// Whether pieces of textures are cut from the fullest block they fit in,
+/// from its smallest range that fits (`VICTORY_POOL_PACK=0`: from the first
+/// block with room, its lowest range that fits, as before).
+fn pack_tight() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_POOL_PACK") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_PACK").is_none_or(|v| v != "0"))
+}
+
+/// For the memory line: the texture blocks, those with nothing in them, the
+/// bytes free in the others (pieces resting count as taken), and their
+/// longest free range, in bytes.
+pub(crate) fn texture_census() -> [u64; 4] {
+    let pool = lock(&TEXTURES);
+    let mut out = [0u64; 4];
+    for block in pool.blocks.iter().flatten() {
+        out[0] += 1;
+        if block.free_bytes >= BLOCK {
+            out[1] += 1;
+        } else {
+            out[2] += block.free_bytes;
+            out[3] = out[3].max(block.free.0.values().copied().max().unwrap_or(0));
+        }
+    }
+    out
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -667,8 +755,10 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let tight = pack_tight();
+    let mut pool = lock(&TEXTURES);
+    pool.tight = tight;
+    let taken = pool.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -688,7 +778,12 @@ pub(crate) unsafe fn texture(
             return None;
         }
         heap
-    })?;
+    });
+    // (The pool's lock is let go before the texture is placed: placing it
+    // and its failure take the lock again.)
+    drop(pool);
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (piece, heap, again) = taken?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -781,10 +876,66 @@ mod tests {
         assert!(r.whole(1024));
     }
 
+    /// Packed tight: a piece goes to the fullest block it fits in, into the
+    /// smallest range there; pieces never overlap, and a block whose pieces
+    /// all came back empties.
+    #[test]
+    fn tight_pieces_go_to_the_fullest_block_and_the_smallest_range() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        pool.tight = true;
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        const K: u64 = 65536;
+        let take = |pool: &mut Pool<u32>, len: u64, now: u64| pool.take(len, K, now, make).unwrap().0;
+        // Block 0 full (two halves), block 1 three quarters full.
+        let a = take(&mut pool, BLOCK / 2, 0);
+        let b = take(&mut pool, BLOCK / 2, 0);
+        let c = take(&mut pool, BLOCK / 2, 0);
+        let d = take(&mut pool, BLOCK / 4, 0);
+        assert_eq!((a.block, b.block, c.block, d.block), (0, 0, 1, 1));
+        // Half of block 0 back: a piece goes to block 1, the fuller one,
+        // where the first block with room was block 0.
+        pool.give(b, 0);
+        pool.rested(REST);
+        let e = take(&mut pool, K, REST);
+        assert_eq!((e.block, e.start), (1, BLOCK / 2 + BLOCK / 4));
+        // Block 1 full now but for ranges of 4 and 1 pieces: a piece of one
+        // goes to the range of one, a piece of 3 to the range of 4.
+        let f = take(&mut pool, BLOCK / 4 - 6 * K, REST);
+        assert_eq!(f.block, 1);
+        let g = take(&mut pool, 4 * K, REST);
+        let h = take(&mut pool, K, REST);
+        assert_eq!((g.block, h.block), (1, 1));
+        let left = BLOCK - (h.start + h.len);
+        assert_eq!(left, 0, "block 1 full: {g:?} {h:?}");
+        pool.give(g, REST);
+        pool.give(e, REST);
+        pool.rested(2 * REST);
+        let i = take(&mut pool, K, 2 * REST);
+        assert_eq!((i.block, i.start), (1, e.start), "the range of one");
+        let j = take(&mut pool, 3 * K, 2 * REST);
+        assert_eq!((j.block, j.start), (1, g.start), "the range of four");
+        let all = [a, c, d, f, h, i, j];
+        for (n, p) in all.iter().enumerate() {
+            for q in &all[n + 1..] {
+                assert!(p.block != q.block || p.start + p.len <= q.start || q.start + q.len <= p.start, "{p:?} {q:?}");
+            }
+        }
+        // Every piece of block 1 back: it is whole again.
+        for p in [c, d, f, h, i, j] {
+            pool.give(p, 3 * REST);
+        }
+        pool.rested(4 * REST);
+        assert!(pool.blocks[1].as_ref().is_none_or(|b| b.free.whole(BLOCK) && b.free_bytes == BLOCK));
+    }
+
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([100, 92, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([100, 93, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
     }

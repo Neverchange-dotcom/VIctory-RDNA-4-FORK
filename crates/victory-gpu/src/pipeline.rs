@@ -180,12 +180,15 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader translated"
                     ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
+                    Err(e) => {
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader does not translate; its pipelines' draws are dropped"
+                        );
+                        learn_refusal(self);
+                    }
                 }
                 done.ok()
             })
@@ -657,6 +660,296 @@ pub(crate) extern "system" fn create_compute_x(
     out: *mut This,
 ) -> HRESULT {
     create_compute(this, desc, iid, out)
+}
+
+/// Device method 0x218, as the title's descriptions show it (logged by
+/// `device::unknown_pipeline`, runs of 2026-11-27): a compute pipeline whose
+/// native program is passed as separate pieces rather than in a shader
+/// container. The description is the root signature, then four (address,
+/// size) pairs: the pipeline registers (always 0x1c bytes), a 0x14-byte
+/// pipeline hash, the GFX10 code (sizes 0x180 to 0x1f9c0) and the program
+/// metadata (0x18 bytes, then 32-byte records). Those are the entries 0, 1,
+/// 6 and 7 of the `FSPX` blob the AMD upscaler's `ACCC` parts carry
+/// (`victory_shader::native::fspx_program`), so they are put back into one,
+/// in a container of one `ACCC` part, and the pipeline is made as a plain
+/// compute pipeline from that container.
+///
+/// `Err` (with why) when the description does not look like that or the
+/// program does not parse; the caller then refuses the call as before.
+/// `VICTORY_PIPELINE_PIECES=0` turns this off.
+#[cfg(windows)]
+pub(crate) fn create_compute_pieces(
+    desc: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> Result<HRESULT, String> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_PIPELINE_PIECES").as_deref() != Ok("0")) {
+        return Err("off (VICTORY_PIPELINE_PIECES=0)".into());
+    }
+    // FSPX entry kinds of the four pieces, and the most bytes each may have.
+    const KINDS: [u32; 4] = [0, 1, 6, 7];
+    const MOST: [usize; 4] = [0x1c, 0x1000, 8 << 20, 2 << 20];
+    if desc.is_null() {
+        return Err("no description".into());
+    }
+    // The root signature and four pairs, read through the kernel: neither
+    // the description nor the pieces are known to be mapped.
+    let mut head = [0u8; 72];
+    if !crate::host::read_into(desc, &mut head) {
+        return Err("the description is not readable".into());
+    }
+    let word = |i: usize| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&head[8 * i..8 * i + 8]);
+        u64::from_le_bytes(w)
+    };
+    let mut pieces: Vec<Vec<u8>> = Vec::with_capacity(4);
+    for (i, most) in MOST.iter().enumerate() {
+        let (at, size) = (word(1 + 2 * i), word(2 + 2 * i));
+        let Ok(size) = usize::try_from(size) else {
+            return Err(format!("piece {i}: size {size:#x}"));
+        };
+        if at == 0 || size == 0 || size > *most || size % 4 != 0 {
+            return Err(format!("piece {i}: {size:#x} bytes at {at:#x}"));
+        }
+        let mut bytes = vec![0u8; size];
+        if !crate::host::read_into(at as usize as *const u8, &mut bytes) {
+            return Err(format!("piece {i}: {size:#x} bytes at {at:#x} not readable"));
+        }
+        pieces.push(bytes);
+    }
+    if pieces[0].len() != 0x1c {
+        return Err(format!("pipeline registers of {:#x} bytes, not 0x1c", pieces[0].len()));
+    }
+    // The program metadata says how many dwords of code it describes.
+    let code_dwords = pieces[3]
+        .get(8..12)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    if code_dwords.map(|n| n * 4) != Some(pieces[2].len()) {
+        return Err(format!(
+            "the metadata describes {code_dwords:?} dwords of code, the code has {:#x} bytes",
+            pieces[2].len()
+        ));
+    }
+
+    // "FSPX", version, entry count, size; entries of 16 bytes (kind,
+    // offset, size, 0); the pieces, each at a 16-byte boundary.
+    let align = |n: usize| (n + 15) & !15;
+    let mut offset = align(0x10 + 16 * pieces.len());
+    let mut entries = Vec::with_capacity(pieces.len());
+    for p in &pieces {
+        entries.push(offset);
+        offset = align(offset + p.len());
+    }
+    let total = offset;
+    let mut fspx = vec![0u8; total];
+    fspx[0..4].copy_from_slice(b"FSPX");
+    fspx[4..8].copy_from_slice(&1u32.to_le_bytes());
+    fspx[8..12].copy_from_slice(&(pieces.len() as u32).to_le_bytes());
+    fspx[12..16].copy_from_slice(&(total as u32).to_le_bytes());
+    for (i, (p, at)) in pieces.iter().zip(&entries).enumerate() {
+        let e = 0x10 + 16 * i;
+        fspx[e..e + 4].copy_from_slice(&KINDS[i].to_le_bytes());
+        fspx[e + 4..e + 8].copy_from_slice(&(*at as u32).to_le_bytes());
+        fspx[e + 8..e + 12].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        fspx[*at..*at + p.len()].copy_from_slice(p);
+    }
+    // The translator's own reading of it, before a pipeline is handed out:
+    // what it refuses here it would refuse at the first dispatch.
+    match victory_shader::native_programs(&fspx) {
+        Ok(programs) if !programs.is_empty() => {}
+        Ok(_) => return Err("no program in the pieces".into()),
+        Err(e) => return Err(format!("the pieces do not parse: {e}")),
+    }
+
+    // A container of one part: "DXBC", digest, version 1.0, size, count 1,
+    // the part's offset; "ACCC", its size, the blob.
+    let part_at = 0x20 + 4;
+    let size = part_at + 8 + fspx.len();
+    let mut container = Vec::with_capacity(size);
+    container.extend_from_slice(b"DXBC");
+    container.extend_from_slice(&[0; 16]);
+    container.extend_from_slice(&1u16.to_le_bytes());
+    container.extend_from_slice(&0u16.to_le_bytes());
+    container.extend_from_slice(&(size as u32).to_le_bytes());
+    container.extend_from_slice(&1u32.to_le_bytes());
+    container.extend_from_slice(&(part_at as u32).to_le_bytes());
+    container.extend_from_slice(b"ACCC");
+    container.extend_from_slice(&(fspx.len() as u32).to_le_bytes());
+    container.extend_from_slice(&fspx);
+    debug_assert_eq!(container.len(), size);
+
+    let shader = shader("compute", &container);
+    if refused_by_name(&shader.hash) {
+        return Err(format!("its program {} is named in VICTORY_PIECES_REFUSE", shader.hash));
+    }
+    if WRONG_OUTPUT.contains(&shader.hash.as_str())
+        && std::env::var_os("VICTORY_PIECES_WRONG").is_none_or(|v| v != "0")
+    {
+        return Err(format!("its program {} translates, but its output breaks the frame", shader.hash));
+    }
+    if learned_refusals().contains(&shader.hash) {
+        return Err(format!(
+            "its program {} did not translate in an earlier run of this translator ({LEARNED_FILE})",
+            shader.hash
+        ));
+    }
+    if let Some(only) = allowed_by_name()
+        && !only.contains(&shader.hash)
+    {
+        return Err(format!("its program {} is not named in VICTORY_PIECES_ONLY", shader.hash));
+    }
+    // Each program once, for the lists `VICTORY_PIECES_REFUSE` and
+    // `VICTORY_PIECES_ONLY` are made from.
+    {
+        static NAMED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        if named.get_or_insert_with(Default::default).insert(shader.hash.clone()) {
+            tracing::info!(program = %shader.hash, "compute pipeline from pieces made");
+        }
+    }
+    Ok(hand_out(vec![shader], None, iid, out))
+}
+
+/// `VICTORY_PIECES_ONLY=<file>`: only the compute pipelines made from pieces
+/// whose program's hash the file names are made (read as
+/// [`refused_by_name`] reads its file); the others are refused at creation.
+/// For finding by halves which of them break the frame.
+#[cfg(windows)]
+fn allowed_by_name() -> Option<&'static std::collections::HashSet<String>> {
+    static NAMED: OnceLock<Option<std::collections::HashSet<String>>> = OnceLock::new();
+    NAMED
+        .get_or_init(|| {
+            let file = std::env::var_os("VICTORY_PIECES_ONLY")?;
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            let set: std::collections::HashSet<String> = text
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .filter(|w| w.len() == 16)
+                .map(str::to_ascii_lowercase)
+                .collect();
+            tracing::info!(file = %std::path::Path::new(&file).display(), programs = set.len(), "only compute pipelines from pieces of these programs are made (VICTORY_PIECES_ONLY)");
+            Some(set)
+        })
+        .as_ref()
+}
+
+/// Compute programs made from pieces that translate, but whose output breaks
+/// the frame: refused at creation like those that do not translate
+/// (`VICTORY_PIECES_WRONG=0`: made all the same). Found by bisection over
+/// the 954 compute programs a world frame binds, one game run per step, each
+/// judged by its captured frames (2026-11-28, Series X build of the title,
+/// the save at the pier): with the 505 that do not translate refused the
+/// frame was grey and unlit; refusing `a0a8a3a346f3e589` as well (16x16
+/// threads, a buffer and a constant buffer in, a 2D texture written, tables
+/// in its code) gave the lit frame that refusing all of them gives.
+// shortcut: refused, not fixed; its translation is to be looked at.
+#[cfg(windows)]
+const WRONG_OUTPUT: &[&str] = &["a0a8a3a346f3e589"];
+
+/// The programs of compute pipelines made from pieces that did not translate,
+/// by build of the translator, kept beside the pipeline library: one line
+/// each, `<hash> <translator build>`.
+#[cfg(windows)]
+const LEARNED_FILE: &str = "pieces-refused.txt";
+
+/// Whether programs that did not translate are written down and their
+/// pipelines refused at creation in later runs (`VICTORY_PIECES_LEARN=0`: not).
+///
+/// A compute pipeline whose program does not translate used to be handed out
+/// all the same, its dispatches dropped: the passes after it then ran on what
+/// it never wrote. With 505 such programs (of 1,023) the title's frame came out
+/// black behind the HUD and 1,050 indirect records a frame were refused (their
+/// arguments are such a pass's output). Refused at creation, as all of them are
+/// with `VICTORY_PIPELINE_PIECES=0`, the title goes without those passes: the
+/// scene is drawn and the indirect records run (3 refused a frame). The first
+/// run of a new build of the translator still hands them out (a translation
+/// that fails is only known at the first dispatch); it writes them down.
+#[cfg(windows)]
+fn learning() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIECES_LEARN").is_none_or(|v| v != "0"))
+}
+
+/// The hashes [`LEARNED_FILE`] names for this build of the translator.
+#[cfg(windows)]
+fn learned_refusals() -> &'static std::collections::HashSet<String> {
+    static SET: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    SET.get_or_init(|| {
+        if !learning() {
+            return Default::default();
+        }
+        let Some(dir) = library::folder() else {
+            return Default::default();
+        };
+        let build = crate::shader_cache::translator_build();
+        let text = std::fs::read_to_string(dir.join(LEARNED_FILE)).unwrap_or_default();
+        let set: std::collections::HashSet<String> = text
+            .lines()
+            .filter_map(|l| {
+                let mut words = l.split_whitespace();
+                let (hash, of) = (words.next()?, words.next()?);
+                (of == build && hash.len() == 16).then(|| hash.to_ascii_lowercase())
+            })
+            .collect();
+        if !set.is_empty() {
+            tracing::info!(
+                programs = set.len(),
+                "compute pipelines from pieces whose program did not translate in an earlier run are refused (VICTORY_PIECES_LEARN=0: not)"
+            );
+        }
+        set
+    })
+}
+
+/// Notes that the program of a compute pipeline made from pieces does not
+/// translate, for the runs after this one ([`learned_refusals`]).
+#[cfg(windows)]
+fn learn_refusal(shader: &Shader) {
+    if !learning() || shader.stage != "compute" {
+        return;
+    }
+    // Only pipelines made from pieces: their containers carry an `ACCC` part.
+    let pieces = victory_shader::Container::parse(&shader.container)
+        .ok()
+        .is_some_and(|c| c.part(victory_shader::FourCC::ACCC).is_some());
+    if !pieces || learned_refusals().contains(&shader.hash) {
+        return;
+    }
+    let Some(dir) = library::folder() else { return };
+    static WRITE: Mutex<()> = Mutex::new(());
+    let _held = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(LEARNED_FILE)) {
+        let _ = writeln!(f, "{} {}", shader.hash, crate::shader_cache::translator_build());
+    }
+}
+
+/// `VICTORY_PIECES_REFUSE=<file>`: the compute pipelines made from pieces
+/// whose program's hash the file names (the 16 hex digits a run's log names
+/// a shader by, anywhere in a line: a list of the programs that do not
+/// translate, `victory translate --list` or the log's "does not translate"
+/// lines) are refused at creation, as all of them are with
+/// `VICTORY_PIPELINE_PIECES=0`: the title goes without them, instead of
+/// getting a pipeline whose dispatches are dropped while the passes after
+/// them run on what the dropped ones never wrote.
+#[cfg(windows)]
+fn refused_by_name(hash: &str) -> bool {
+    static NAMED: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    let named = NAMED.get_or_init(|| {
+        let Some(file) = std::env::var_os("VICTORY_PIECES_REFUSE") else {
+            return Default::default();
+        };
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let set: std::collections::HashSet<String> = text
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .filter(|w| w.len() == 16)
+            .map(str::to_ascii_lowercase)
+            .collect();
+        tracing::info!(file = %std::path::Path::new(&file).display(), programs = set.len(), "compute pipelines from pieces of these programs are refused (VICTORY_PIECES_REFUSE)");
+        set
+    });
+    named.contains(hash)
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a

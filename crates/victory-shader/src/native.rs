@@ -544,7 +544,8 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         let sgprs = match root {
             RootType::Table => 1,
             RootType::Descriptor => 2,
-            // The code holds its words; no user data.
+            RootType::Constants => u.dwords as u32,
+            RootType::ResourceHeap | RootType::SamplerHeap => 1,
             RootType::ImmediateSampler => 0,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
         };
@@ -560,6 +561,9 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         }
         used.push(u);
     }
+    let rsrc2 = u32_at(packet, PACKET_RSRC2)?;
+    let first = meta.get(FSPX_FIRST_USER).map_or(0, |b| b & 0x7F);
+    heap_bases(&mut layout, first, (rsrc2 >> 1 & 0x1F) as u8);
     Ok(NativeProgram {
         stage: HwStage::Cs,
         wave64,
@@ -567,11 +571,61 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         layout,
         used,
         io: StageIo::Cs(ComputeIo {
-            rsrc2: u32_at(packet, PACKET_RSRC2)?,
+            rsrc2,
             threads: [threads(0)?, threads(1)?, threads(2)?],
         }),
         code: code.to_vec(),
     })
+}
+
+/// The metadata byte that holds the first user-data dword of the root
+/// parameters (bit 7 is a flag of its own).
+const FSPX_FIRST_USER: usize = 0x15;
+
+/// [`RootParam::slot`] of the heap bases [`heap_bases`] adds: past any
+/// root signature's parameters, so no host binding names them.
+pub const HEAP_BASE_SLOT: u8 = 0xF0;
+
+/// The base addresses of the directly indexed heaps (SM 6.6 dynamic
+/// resources) of an `FSPX` program, which its records do not name: the AMD
+/// compiler lists the root parameters the code reads, and the console adds
+/// the 32-bit base of each heap the root signature indexes directly in the
+/// user SGPRs after its parameters, the view heap first, then the sampler
+/// heap. The code adds a descriptor's offset to them and loads it
+/// (`s_add_u32 s36, s10, s26` and `s_add_u32 s37, 0, src_scc`, then
+/// `s_load_dwordx4 s[36:39], s[36:37], null`; `s_mov_b32 s42, s11`,
+/// `s_mov_b32 s43, 0`, then `s_load_dwordx4 s[88:91], s[42:43], 0x430`, the
+/// sampler at slot 67). Unnamed, such a load traced to no root parameter,
+/// and 77 compute programs were refused ("a descriptor outside the heaps")
+/// along with every program whose heap descriptor the code made raw.
+///
+/// Every user SGPR from `first` on that no parameter holds, past the last
+/// one that does, becomes a heap base of one dword: a view heap's for the
+/// translation, which picks the heap by how a descriptor is used (both
+/// bases are 0 on the host, see [`crate::emit`]).
+// shortcut: which heaps a root signature indexes, and so which register is
+// which, is not in the metadata; a register taken for a heap that is
+// another parameter nothing reads stays unread. One read as a number reads 0
+// (a heap base) where it used to refuse the program.
+fn heap_bases(layout: &mut Vec<RootParam>, first: u8, user_sgprs: u8) {
+    let end = layout
+        .iter()
+        .filter(|p| p.sgprs > 0)
+        .map(|p| u32::from(p.user_data) + p.sgprs)
+        .max()
+        .unwrap_or(u32::from(first))
+        .max(u32::from(first));
+    for (k, sgpr) in (end..u32::from(user_sgprs)).enumerate() {
+        let Ok(user_data) = u8::try_from(sgpr) else { break };
+        layout.push(RootParam {
+            root: RootType::ResourceHeap,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot: HEAP_BASE_SLOT.saturating_add(k as u8),
+        });
+    }
 }
 
 fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {

@@ -628,16 +628,41 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // `VICTORY_DSTORAGE_WORKERS=<n>`: that many workers (unset: one a
+        // logical processor). `VICTORY_DSTORAGE_PRIORITY=below|lowest`: they
+        // run under the title's threads, so a burst of inflating (a dense
+        // part of the world streaming in) takes the processors the title
+        // leaves free and does not preempt its render thread.
+        let workers = std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+        let priority = match std::env::var("VICTORY_DSTORAGE_PRIORITY").as_deref().map(str::trim) {
+            Ok("below") => Some(windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL),
+            Ok("lowest") => Some(windows_sys::Win32::System::Threading::THREAD_PRIORITY_LOWEST),
+            _ => None,
+        };
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        if let Some(p) = priority {
+                            // SAFETY: the calling thread's own pseudo handle.
+                            unsafe {
+                                windows_sys::Win32::System::Threading::SetThreadPriority(
+                                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                    p,
+                                );
+                            }
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, priority = ?priority, "dstorage: workers");
     });
     Some(scheduler)
 }

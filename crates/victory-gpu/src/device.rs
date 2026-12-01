@@ -399,6 +399,34 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     E_NOTIMPL
 }
 
+/// Device method 0x218: a compute pipeline from its native program's pieces
+/// ([`pipeline::create_compute_pieces`]); what does not look like that is
+/// refused as before ([`unknown_pipeline`], which logs the description).
+extern "system" fn compute_pieces(this: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        static REFUSED: AtomicU32 = AtomicU32::new(0);
+        match pipeline::create_compute_pieces(desc, iid, out) {
+            Ok(hr) => {
+                let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+                if made <= 2 || made.is_power_of_two() {
+                    tracing::info!(made, ?hr, "device 0x218: compute pipeline made from its program's pieces");
+                }
+                return hr;
+            }
+            Err(why) => {
+                let refused = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+                if refused <= 4 || refused.is_power_of_two() {
+                    tracing::warn!(refused, why, "device 0x218: the pieces of a compute pipeline were not taken");
+                }
+            }
+        }
+    }
+    unknown_pipeline::<0x218>(this, desc, iid, out)
+}
+
 /// The host device's state: the console's device is removed when the host's is
 /// (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
 extern "system" fn removed_reason(_: This) -> HRESULT {
@@ -452,7 +480,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = compute_pieces as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238

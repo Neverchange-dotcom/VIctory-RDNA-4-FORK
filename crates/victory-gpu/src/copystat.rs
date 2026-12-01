@@ -1491,6 +1491,7 @@ pub(crate) fn log(frames: f64) {
             text.join(", ")
         );
     }
+    crate::texture::alias_line(frames);
     for (what, (n, us, longest)) in by.into_iter().take(40) {
         tracing::info!(
             "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",

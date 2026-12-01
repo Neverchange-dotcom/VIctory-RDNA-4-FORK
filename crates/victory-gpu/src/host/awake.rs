@@ -30,9 +30,21 @@ RWByteAddressBuffer sum : register(u0);
 void main(uint3 id : SV_DispatchThreadID) {
     uint x = id.x;
     [loop] for (uint i = 0; i < 400000u; i++) x = x * 1664525u + 1013904223u;
-    sum.Store(id.x * 4u, x);
+    // (The buffer holds 64 results: groups past the first share them.)
+    sum.Store((id.x & 63u) * 4u, x);
 }
 "#;
+
+/// Groups of 64 threads each send of [`COUNT`] has (`VICTORY_CARD_AWAKE_GROUPS`, 1 to 64;
+/// 1 by default, as before). More groups are more load for the driver to see
+/// between submissions, so it keeps the clocks higher, at the cost of that many
+/// wave slots of the card's thousands.
+fn groups() -> u32 {
+    static GROUPS: OnceLock<u32> = OnceLock::new();
+    *GROUPS.get_or_init(|| {
+        std::env::var("VICTORY_CARD_AWAKE_GROUPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1u32).clamp(1, 64)
+    })
+}
 
 /// Quiet this long after the last submission.
 const QUIET_MS: u64 = 250;
@@ -170,7 +182,7 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, &pso)?;
             list.SetComputeRootSignature(&root);
             list.SetComputeRootUnorderedAccessView(0, sum.GetGPUVirtualAddress());
-            list.Dispatch(1, 1, 1);
+            list.Dispatch(groups(), 1, 1);
             list.Close()?;
             lists.push(Some(list.cast::<ID3D12CommandList>()?));
         }

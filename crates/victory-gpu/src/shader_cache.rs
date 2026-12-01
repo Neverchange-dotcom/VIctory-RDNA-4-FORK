@@ -44,6 +44,12 @@ static CHANGED: AtomicU64 = AtomicU64::new(0);
 /// The build of the translator (the BLAKE3 of its sources, `build.rs`).
 const SOURCE: &str = env!("VICTORY_TRANSLATOR");
 
+/// [`SOURCE`], for what is kept per build of the translator elsewhere
+/// (`pipeline::learned_refusals`).
+pub(crate) fn translator_build() -> &'static str {
+    SOURCE
+}
+
 /// How cached translations are keyed (`VICTORY_SHADER_KEY`).
 fn keyed_by_source() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -161,7 +167,7 @@ pub(crate) fn translation() -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = guarded_translate;
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, true)?,
         None => translate(container)?,
@@ -173,10 +179,34 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = guarded_translate;
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
         None => translate(container),
+    }
+}
+
+/// [`victory_shader::emit::translate`], with a panic of the translator
+/// turned into a failed translation: the shader's draws are dropped as for
+/// any shader that does not translate, instead of the panic unwinding
+/// through the thread that asked (a pipeline worker or the submitting
+/// thread) and ending the run. (Compute programs that newly got past
+/// resource tracking reached an emitter bug, "forward reference outside a
+/// phi", in the offline batch.)
+fn guarded_translate(container: &[u8]) -> Result<HostShader, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        victory_shader::emit::translate(container)
+    })) {
+        Ok(done) => done.map_err(|e| e.to_string()),
+        Err(panic) => {
+            victory_shader::emit::reset_after_panic();
+            let why = panic
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "a panic".to_owned());
+            Err(format!("the translator panicked: {why}"))
+        }
     }
 }
 

@@ -126,6 +126,8 @@ struct Card {
     sent: Mutex<SentRuns>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    /// The copy itself, for [`CARD_TOUCHED`] (set when it joins [`CARDED`]).
+    me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -322,6 +324,23 @@ pub(crate) fn card_room_kept() -> u64 {
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// Of [`CARDED`], the copies whose CPU side changed since [`card_dirty`] last
+/// took them (each once: listed when `Card::touched` goes from false to true).
+/// `card_dirty` runs for every submission and went through all of `CARDED`,
+/// some thousands of copies of which a few dozen had changed: three atomic
+/// writes and two cache lines a copy, 5 % of the submitting thread (sampled
+/// 2026-11-28, 19 preparings a frame). Now it looks at these alone.
+static CARD_TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// `shadow`, a copy in the card's memory just made, joins [`CARDED`].
+fn carded(shadow: &Arc<Shadow>) {
+    let weak = Arc::downgrade(shadow);
+    if let Some(card) = &shadow.card {
+        let _ = card.me.set(weak.clone());
+    }
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(weak);
+}
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
@@ -633,11 +652,19 @@ impl SentRuns {
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
+    // (Held throughout, as before: one taking at a time.)
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    carded.retain(|weak| {
+    // The copies that are gone leave the list now and then; nothing else is
+    // looked at in all of it any more ([`CARD_TOUCHED`]).
+    static TAKINGS: AtomicU64 = AtomicU64::new(0);
+    if TAKINGS.fetch_add(1, Ordering::Relaxed) % 1024 == 0 {
+        carded.retain(|weak| weak.strong_count() > 0);
+    }
+    let touched = std::mem::take(&mut *CARD_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
+    for weak in touched {
         let Some(shadow) = weak.upgrade() else {
-            return false;
+            continue;
         };
         let ranges = shadow
             .card
@@ -657,8 +684,9 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         if !ranges.is_empty() {
             out.push((shadow, ranges));
         }
-        true
-    });
+    }
+    // In the order the copies were made, as going through `CARDED` gave them.
+    out.sort_by_key(|(shadow, _)| shadow.id);
     out
 }
 
@@ -1492,7 +1520,15 @@ struct Workers {
 /// more, 95 times a frame.
 fn spin(there: impl Fn() -> bool) {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    #[allow(unused_mut)]
+    let mut most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    // Diagnostics: `VICTORY_AB=<s>,VICTORY_WIDE_SPIN_ALT` with
+    // `VICTORY_WIDE_SPIN_ALT_US=<us>`: that wait in the phases with the switch.
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_WIDE_SPIN_ALT") == Some(true) {
+        static ALT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        most = *ALT.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN_ALT_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000));
+    }
     if most == 0 {
         return;
     }
@@ -1506,7 +1542,15 @@ fn spin(there: impl Fn() -> bool) {
 
 /// How many threads are kept for [`wide`].
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    // `VICTORY_WIDE_THREADS=<n>` (2 to 16) sets how many.
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_WIDE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(2, 16))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -1556,6 +1600,10 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
+    // One job is this thread's: so many threads are woken, not all of them
+    // for two or three jobs (each a call into the kernel, and a thread more
+    // at the queue's lock: the waking was 2 % of the submitting thread).
+    let others = jobs.len() - 1;
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1572,7 +1620,14 @@ fn wide(jobs: Vec<Job>) {
             }));
         }
     }
-    workers.more.notify_all();
+    if others >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        // (A thread that is not waiting looks at the queue before it does.)
+        for _ in 0..others {
+            workers.more.notify_one();
+        }
+    }
     loop {
         let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         match job {
@@ -3660,6 +3715,37 @@ impl Shadow {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
+    /// Whether every byte of title memory `[from, to)` lies in a range that
+    /// those submissions may be writing through this copy: what they write
+    /// there is this copy's to hold, and a refresh of it leaves it alone
+    /// ([`Shadow::update`]). `false` for a byte that only another copy's
+    /// flights may write (`crate::host`'s crossed refreshes).
+    pub(crate) fn pending_covers(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return true;
+        }
+        let mut ranges: Vec<(usize, usize)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .filter(|&(a, e)| a < to && e > from)
+            .collect();
+        ranges.sort_unstable();
+        let mut at = from;
+        for (a, e) in ranges {
+            if a > at {
+                return false;
+            }
+            at = at.max(e);
+            if at >= to {
+                return true;
+            }
+        }
+        at >= to
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
     /// title bytes behind: a range shaders may be writing holds a page the
     /// title wrote since the copy last took it. The answer comes from the
@@ -4286,7 +4372,13 @@ impl Shadow {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
                     } else {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        // (The up-copy check looks at what goes up here too:
+                        // it measures the sends as they are, echoes left out.)
+                        let was = crate::host::upcheck::on().then(|| held.to_vec());
                         held.copy_from_slice(title);
+                        if let Some(was) = was {
+                            crate::host::upcheck::note(self.id, at - start, &was, held);
+                        }
                         self.changed(at - start, next - start);
                         self.card_changed(at - start, next - start);
                     }
@@ -4305,7 +4397,7 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
+            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() {
                 return self.take_landed(from, to);
             }
             return self.copy(from, to);
@@ -4411,7 +4503,12 @@ impl Shadow {
             }
         }
         // (Under the lock: what takes the list sees it or finds it set.)
-        card.touched.store(true, Ordering::Release);
+        // Listed for `card_dirty` the first time since it was last taken.
+        if !card.touched.swap(true, Ordering::AcqRel)
+            && let Some(me) = card.me.get()
+        {
+            CARD_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        }
     }
 
     /// Whether shaders were ever declared to write it.
@@ -4708,6 +4805,7 @@ impl Shadow {
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                me: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
@@ -4864,6 +4962,7 @@ mod land_tests {
             dirty: Mutex::default(),
             sent: Mutex::default(),
                 touched: Default::default(),
+                me: Default::default(),
             size: len as u64,
         });
         Some(shadow)
@@ -5285,6 +5384,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                 touched: Default::default(),
+                me: Default::default(),
                     size,
                 };
                 (on_card, Some(card))
@@ -5310,7 +5410,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         shadow.card = card;
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+            carded(&shadow);
         }
         entry.shadow = Some(shadow);
     }
@@ -5522,10 +5622,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
+        me: Default::default(),
         size: len,
     });
     let shadow = Arc::new(shadow);
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    carded(&shadow);
     Some(shadow)
 }
 
@@ -5611,6 +5712,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                me: Default::default(),
                 size: len,
             };
             (on_card, Some(card))
@@ -5629,7 +5731,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     shadow.card = card;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+        carded(&shadow);
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());

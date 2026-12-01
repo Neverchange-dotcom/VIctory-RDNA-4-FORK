@@ -438,6 +438,14 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+/// After a panic of [`translate`] or [`emit_with_retries`] caught on this
+/// thread: the translation modes they set for a retry and put back after it
+/// are put back here, so the next translation on the thread is not lowered in
+/// the mode of the one that panicked.
+pub fn reset_after_panic() {
+    lower::reset_thread_modes();
+}
+
 /// [`emit`] with the same second tries as [`translate`] (first halves of
 /// interpolations as pairs, mask operations on numbers), for tools that
 /// run the stages themselves.

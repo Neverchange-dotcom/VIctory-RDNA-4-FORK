@@ -33,8 +33,8 @@
 use std::collections::HashMap;
 
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
-    successors,
+    Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand,
+    pred, successors,
 };
 
 /// Dead-code elimination.
@@ -246,6 +246,117 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+    }
+
+    /// Gives each size query (`dx.op.getDimensions`) of a view picked from
+    /// the heap by an index the same in every lane a handle of its own, made
+    /// just above it from the same annotation and from the index as the
+    /// wave's first lane has it (`waveReadLaneFirst`); the view's other uses
+    /// keep their handle. Returns how many.
+    ///
+    /// AMD's D3D12 compiler (amdxc64 32.0.32029.2010, RDNA4) crashes making
+    /// a pipeline (an access violation reading address 8, always at the same
+    /// instruction) when a program reads the size of a buffer view and, below
+    /// that, reads the view itself, through the same handle or another one
+    /// from the same heap index (with or without `NonUniformResourceIndex`):
+    /// in HLSL, `b.GetDimensions(n); o.Store(0, n); o.Store(4, b.Load(0));`
+    /// for a `ByteAddressBuffer`, `StructuredBuffer` or `Buffer` from
+    /// `ResourceDescriptorHeap`. A load above the size query, or the query's
+    /// index read from the first lane, makes it. Compute program
+    /// `f16876929fa64f9f` reads the size of a byte-address buffer to pick its
+    /// last record (and the size of a 2D texture it gathers from); its
+    /// pipeline was never made.
+    ///
+    /// The index of a handle not marked non-uniform is the same in every
+    /// lane, so the first lane's is the index: nothing the program computes
+    /// changes. `VICTORY_SIZE_HANDLE=0` leaves the size queries as they were.
+    pub(crate) fn own_size_query_handles(&mut self) -> usize {
+        let reached = self.reached();
+        let named = |m: &Module, f: u32, name: &str| m.funcs[f as usize].name == name;
+        let mut first_lane = None;
+        let mut made = 0;
+        for b in 0..self.blocks.len() {
+            if !reached[b] {
+                continue;
+            }
+            let mut k = 0;
+            while k < self.blocks[b].body.len() {
+                let query = self.blocks[b].body[k];
+                k += 1;
+                let Op::Call(f, args) = &self.insts[query as usize].op else {
+                    continue;
+                };
+                if !named(self, *f, "dx.op.getDimensions") {
+                    continue;
+                }
+                // dims(opcode, handle, mip), the handle annotate(opcode,
+                // fromHeap(opcode, index, samplers, non-uniform), props).
+                let Some(&V::Inst(annotated)) = args.get(1) else {
+                    continue;
+                };
+                let Op::Call(fa, a_args) = &self.insts[annotated as usize].op else {
+                    continue;
+                };
+                if !named(self, *fa, "dx.op.annotateHandle") {
+                    continue;
+                }
+                let Some(&V::Inst(made_from)) = a_args.get(1) else {
+                    continue;
+                };
+                let Op::Call(fh, h_args) = &self.insts[made_from as usize].op else {
+                    continue;
+                };
+                if !named(self, *fh, "dx.op.createHandleFromHeap")
+                    || h_args.len() != 4
+                    || self.int_value(h_args[3]) != Some(0)
+                {
+                    continue;
+                }
+                let index = h_args[1];
+                let i32t = self.int(32);
+                let read_first = *first_lane.get_or_insert_with(|| {
+                    let fty = self.func_ty(i32t, vec![i32t, i32t]);
+                    self.ptr(fty);
+                    let V::Func(f) = self.function(
+                        "dx.op.waveReadLaneFirst.i32",
+                        fty,
+                        Some(Attr::NoUnwind),
+                        false,
+                    ) else {
+                        unreachable!()
+                    };
+                    f
+                });
+                let opcode = self.int_const(i32t, 118);
+                let first = self.insts.len() as u32;
+                self.insts.push(Inst {
+                    ty: i32t,
+                    op: Op::Call(read_first, vec![opcode, index]),
+                });
+                let mut h_own = self.insts[made_from as usize].clone();
+                if let Op::Call(_, xs) = &mut h_own.op {
+                    xs[1] = V::Inst(first);
+                }
+                let own = self.insts.len() as u32;
+                self.insts.push(h_own);
+                let mut a_own = self.insts[annotated as usize].clone();
+                if let Op::Call(_, xs) = &mut a_own.op {
+                    xs[1] = V::Inst(own);
+                }
+                let own_annotated = self.insts.len() as u32;
+                self.insts.push(a_own);
+                if let Op::Call(_, xs) = &mut self.insts[query as usize].op {
+                    xs[1] = V::Inst(own_annotated);
+                }
+                // All three just above the query.
+                self.blocks[b]
+                    .body
+                    .splice(k - 1..k - 1, [first, own, own_annotated]);
+                k += 3;
+                made += 1;
+            }
+        }
+        made
     }
 
     /// Per function: what a call of it does.
@@ -1529,6 +1640,81 @@ mod tests {
         m.optimise(REUSE);
         assert_eq!(stores(&m, then), [[again, again]]);
         assert_eq!(body(&m, then), 2);
+        m.write();
+    }
+
+    #[test]
+    fn a_size_query_reads_through_a_handle_of_its_own() {
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let (i32t, i1) = (m.int(32), m.int(1));
+        let from_heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1, i1]);
+        m.ptr(from_heap_ty);
+        let from_heap = m.function(
+            "dx.op.createHandleFromHeap",
+            from_heap_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let three = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(three);
+        let annotate = m.function("dx.op.annotateHandle", three, Some(Attr::ReadNone), false);
+        let dims = m.function("dx.op.getDimensions", three, Some(Attr::ReadOnly), false);
+        let (op, index, props) = (m.i32(218), m.i32(7), m.i32(11));
+        let (no, yes) = (m.bool(false), m.bool(true));
+        let made = m.call(b, from_heap, vec![op, index, no, no]);
+        let handle = m.call(b, annotate, vec![op, made, props]);
+        let size = m.call(b, dims, vec![op, handle, props]);
+        let read = m.call(b, reads, vec![handle, size]);
+        m.call(b, writes, vec![read, size]);
+        // A view whose index may differ between lanes is left alone.
+        let varying = m.call(b, from_heap, vec![op, index, no, yes]);
+        let varying = m.call(b, annotate, vec![op, varying, props]);
+        let varying_size = m.call(b, dims, vec![op, varying, props]);
+        m.call(b, writes, vec![varying_size, varying_size]);
+        m.terminate(b, Term::Ret);
+        m.optimise(ALL);
+        assert_eq!(m.own_size_query_handles(), 1);
+        let call = |m: &Module, v: V| -> (String, Vec<V>) {
+            let V::Inst(i) = v else { unreachable!() };
+            let Op::Call(f, args) = &m.insts[i as usize].op else {
+                unreachable!()
+            };
+            (m.funcs[*f as usize].name.clone(), args.clone())
+        };
+        // The load keeps the shared handle; the size query has its own,
+        // made just above it from the first lane's index.
+        assert_eq!(call(&m, read).1[0], handle);
+        let own = call(&m, size).1[1];
+        assert_ne!(own, handle);
+        let (name, own_args) = call(&m, own);
+        assert_eq!(
+            (name.as_str(), own_args[2]),
+            ("dx.op.annotateHandle", props)
+        );
+        let (name, from_args) = call(&m, own_args[1]);
+        assert_eq!(name, "dx.op.createHandleFromHeap");
+        assert_eq!((from_args[2], from_args[3]), (no, no));
+        let (name, first_args) = call(&m, from_args[1]);
+        assert_eq!(name, "dx.op.waveReadLaneFirst.i32");
+        assert_eq!(first_args[1], index);
+        let at = |v: V| {
+            m.blocks[b]
+                .body
+                .iter()
+                .position(|&i| V::Inst(i) == v)
+                .unwrap()
+        };
+        assert_eq!(
+            [at(from_args[1]), at(own_args[1]), at(own)],
+            [at(size) - 3, at(size) - 2, at(size) - 1]
+        );
+        assert_eq!(call(&m, varying_size).1[1], varying);
         m.write();
     }
 

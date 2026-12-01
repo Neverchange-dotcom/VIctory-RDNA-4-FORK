@@ -1297,20 +1297,103 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
+    if already_shown(&physical, to, from, len) {
+        // The host's mapping stays as it is (no unmap and map of the same
+        // pages); the GPU side is told as if it had been made again.
+        victory_gpu::title_memory_unmapping(to, len);
+        victory_gpu::title_memory_remapped(to, len);
+        return true;
+    }
     unmap(&mut physical, to, len);
-    for k in (0..len).step_by(PAGE) {
-        if from == 0 {
-            break;
-        }
-        let at = from + k;
-        let Some(slice) = physical.slice_at(at) else {
+    let mut k = 0;
+    while k < len && from != 0 {
+        let Some(slice) = physical.slice_at(from + k) else {
             return false;
         };
+        // `VICTORY_ALIAS_RUNS=1`: pages that follow each other in the same
+        // section become one view (one map now, one unmap later) instead of
+        // a view each; the run's placeholders are joined first. Should that
+        // fail, page by page as before.
+        let run = if alias_runs() { run_of(&physical, from + k, len - k, &slice) } else { PAGE };
+        if run > PAGE && join_placeholders(&mut physical, to + k, run) && map(&mut physical, to + k, run, slice.clone()) {
+            k += run;
+            continue;
+        }
         if !map(&mut physical, to + k, PAGE, slice) {
             return false;
         }
+        k += PAGE;
     }
     true
+}
+
+fn alias_runs() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALIAS_RUNS").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// Bytes from `at` (at most `most`) whose pages are those of `first` and the
+/// ones after it in its section.
+fn run_of(physical: &Physical, at: usize, most: usize, first: &Slice) -> usize {
+    // `VICTORY_ALIAS_RUNS_MAX=<pages>`: runs at most that long (unset: no bound).
+    static MAX: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("VICTORY_ALIAS_RUNS_MAX").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(usize::MAX / PAGE)
+    });
+    let most = most.min(*MAX * PAGE);
+    let mut run = PAGE;
+    while run < most {
+        match physical.slice_at(at + run) {
+            Some(s) if Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + run / PAGE => run += PAGE,
+            _ => break,
+        }
+    }
+    run
+}
+
+/// Joins the placeholders that make up `[base, base + len)` (left a page
+/// each by unmapping one view a page) into one; their notes as our own holes
+/// go. False if the host would not (the range is not placeholders only).
+/// `VirtualFree`'s `MEM_COALESCE_PLACEHOLDERS` (winnt.h), not exported by
+/// windows-sys under this name.
+const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
+
+fn join_placeholders(physical: &mut Physical, base: usize, len: usize) -> bool {
+    // SAFETY: acts only on placeholders; fails otherwise and changes nothing.
+    let joined = unsafe {
+        VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+    } != 0;
+    if joined {
+        for p in (base..base + len).step_by(PAGE) {
+            physical.holes.remove(&p);
+        }
+        physical.holes.insert(base, len);
+    }
+    joined
+}
+
+/// `VICTORY_ALIAS_SAME=1`: a page-mapping copy whose every page already
+/// shows what it is to show (the same physical page, or nothing for an
+/// unmapping) makes no system calls. Counted either way (a line at powers
+/// of two): ranges asked, and of them already shown.
+fn already_shown(physical: &Physical, to: usize, from: usize, len: usize) -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALIAS_SAME").is_some_and(|v| v == "1"));
+    static COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let same = (0..len).step_by(PAGE).all(|k| {
+        let now = physical.slice_at(to + k);
+        if from == 0 {
+            return now.is_none();
+        }
+        match (now, physical.slice_at(from + k)) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.section, &b.section) && a.index == b.index,
+            _ => false,
+        }
+    });
+    let asked = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let shown = COUNTS[1].fetch_add(u64::from(same), Ordering::Relaxed) + u64::from(same);
+    if asked.is_power_of_two() && asked >= 1024 {
+        tracing::info!(asked, shown, skipped = *ON, "page-mapping copies: ranges asked, of them already shown (VICTORY_ALIAS_SAME)");
+    }
+    same && *ON
 }
 
 /// [`map_alias`] of many ranges, in order.

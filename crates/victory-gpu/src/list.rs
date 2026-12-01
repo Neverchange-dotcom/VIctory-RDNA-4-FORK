@@ -241,6 +241,18 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// [`IDLE_MOST`]'s count, or `VICTORY_IDLE_LISTS` (at least 16). Each idle
+/// host list keeps its two command allocators at the largest size anything
+/// recorded into them ever took: the driver's memory for them is the PC's,
+/// and with some 1,500 host lists alive in gameplay it is gigabytes of it.
+#[cfg(windows)]
+fn idle_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_IDLE_LISTS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(IDLE_MOST.0, |n| n.max(16))
+    })
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -280,7 +292,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -288,7 +300,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }
@@ -2379,6 +2391,155 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 #[cfg(windows)]
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+
+/// `VICTORY_ALIAS_CAST`: a texture made with R9G9B9E5 among its castable
+/// formats (enhanced creation, initial layout) takes the host's legacy state
+/// changes and an R9G9B9E5 view. `cargo test -p victory-gpu
+/// castable_texture_takes_legacy_barriers -- --nocapture`.
+#[cfg(all(test, windows))]
+mod castable_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::Interface;
+
+    #[test]
+    fn castable_texture_takes_legacy_barriers() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut o).cast(), size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32)
+        };
+        println!("relaxed format casting: {:?} {}", known.is_ok(), o.RelaxedFormatCastingSupported.as_bool());
+        let Ok(device) = host.device.cast::<ID3D12Device10>() else {
+            println!("no ID3D12Device10");
+            return;
+        };
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 128,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let casts = [DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP];
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: plain object creation.
+        let made = unsafe {
+            device.CreateCommittedResource3(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                None,
+                None::<&ID3D12ProtectedResourceSession>,
+                Some(&casts),
+                &mut texture,
+            )
+        };
+        println!("castable texture made: {made:?}");
+        let Some(texture) = texture else { return };
+        // SAFETY: plain object creation; a descriptor heap of ours.
+        unsafe {
+            let views: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            };
+            host.device.CreateShaderResourceView(&texture, Some(&srv), views.GetCPUDescriptorHandleForHeapStart());
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            let mut at = views.GetCPUDescriptorHandleForHeapStart();
+            at.ptr += host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            host.device.CreateUnorderedAccessView(&texture, None, Some(&uav), at);
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let there = [crate::host::transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)];
+            list.ResourceBarrier(&there);
+            let back = [crate::host::transition(&texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
+            list.ResourceBarrier(&back);
+            let closed = list.Close();
+            println!("legacy transitions on it, list closed: {closed:?}; device removed: {:?}", host.device.GetDeviceRemovedReason());
+            assert!(closed.is_ok());
+        }
+    }
+
+    /// The same for a texture that starts in a set of read states (what is
+    /// left of the console's "generic read" on a texture): made in the
+    /// generic read layout, it takes legacy changes from those states.
+    #[test]
+    fn castable_texture_in_read_states_takes_legacy_barriers() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Ok(device) = host.device.cast::<ID3D12Device10>() else {
+            return;
+        };
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let casts = [DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP];
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: plain object creation.
+        let made = unsafe {
+            device.CreateCommittedResource3(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_BARRIER_LAYOUT_GENERIC_READ,
+                None,
+                None::<&ID3D12ProtectedResourceSession>,
+                Some(&casts),
+                &mut texture,
+            )
+        };
+        println!("castable texture in the generic read layout made: {made:?}");
+        let Some(texture) = texture else { return };
+        let reads = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // SAFETY: plain object creation; a list of ours.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            list.ResourceBarrier(&[crate::host::transition(&texture, reads, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.ResourceBarrier(&[crate::host::transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, reads)]);
+            let closed = list.Close();
+            println!("legacy transitions from read states, list closed: {closed:?}; device removed: {:?}", host.device.GetDeviceRemovedReason());
+            assert!(closed.is_ok());
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

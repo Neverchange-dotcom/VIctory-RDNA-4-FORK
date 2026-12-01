@@ -46,10 +46,44 @@ pub(crate) fn in_place_on() -> bool {
     on() && crate::toggled!("VICTORY_PORT_CBV_PLACE")
 }
 
+/// Whether a table's constant buffer whose bytes lie in a host copy in the
+/// card's memory (`crate::shadow::cards`) is given to the card there: a raw
+/// view of the copy's bytes, which the submission brings up to date with a
+/// refresh like any buffer view of a table (`VICTORY_CBV_ON_CARD=1`, OFF by
+/// default: copied at submission as before).
+///
+/// Why it was tried: such a constant buffer is a copy of its bytes made at
+/// submission (a "fill"), out of title memory after waiting for the flights
+/// whose shaders write those bytes, or, with `VICTORY_CARD_STEPS`, out of the
+/// card's copy by a list of ours in front of the submission. The title's
+/// GPU-made constants (five blocks read by some 240-320 draws a frame in the
+/// deck scene, written by its own passes every frame) are of that kind: the
+/// card steps' copies of them were the one-frame stretched objects (13-42
+/// frames in 1,000 with steps, none without), and without the steps every
+/// submission that read them waits for the flights (frames 61-64 ms
+/// against 42).
+///
+/// Why it is off: measured 2026-11-28 in the deck scene with card steps off
+/// (`VICTORY_CARD_STEPS=0`), before `crate::host`'s in-place wait existed:
+/// 321 such constant buffers a frame read on the card, 37 frames of 1,121
+/// with 40+ blocks unlike both neighbours (33 per 1,000), against none in 757
+/// frames copied at submission (`FsrBalanced-fixA-20261128-224801.log`). What
+/// stretched was not these reads but what they let happen: without the
+/// fills' waits for the flights that write those blocks, submissions went to
+/// the card before the flights had landed, and their shaders read IN PLACE
+/// bytes the flights wrote through a host copy (the card steps showed the
+/// same; `crate::host`'s `in_place_wait` holds such submissions back since).
+/// Not measured again with that wait.
+pub(crate) fn on_card_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    on() && *ON.get_or_init(|| crate::switch::on("VICTORY_CBV_ON_CARD"))
+}
+
 /// Since the last line: tables' constant buffers given in place, their bytes;
 /// copied as before because not in place, because not on 16 bytes; title
-/// slots' constant buffers whose twin is a raw view.
-static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// slots' constant buffers whose twin is a raw view; given where they are in
+/// a host copy in the card's memory, their bytes.
+static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// A table's constant buffer of `size` bytes was given in place.
 pub(crate) fn in_place(size: u32) {
@@ -68,6 +102,13 @@ pub(crate) fn twinned() {
     STATS[4].fetch_add(1, Relaxed);
 }
 
+/// A table's constant buffer of `size` bytes was given where it is in a host
+/// copy in the card's memory ([`on_card_on`]).
+pub(crate) fn on_card(size: u32) {
+    STATS[5].fetch_add(1, Relaxed);
+    STATS[6].fetch_add(u64::from(size), Relaxed);
+}
+
 /// Whether a constant buffer at host address `gpu` can be a raw view of
 /// those bytes: on 16 bytes.
 pub(crate) fn raw_ok(gpu: u64) -> bool {
@@ -82,9 +123,12 @@ pub(crate) fn log(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9)).collect();
     tracing::info!(
         "renderer port 5 (VICTORY_PORT_CBV=1) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \
-         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin",
+         no step at submission); {:.0} read where they are in host copies in the card's memory ({:.1} KB, VICTORY_CBV_ON_CARD); \
+         copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin",
         s[0],
         s[1] / 1024.0,
+        s[5],
+        s[6] / 1024.0,
         s[2],
         s[3],
         s[4],

@@ -254,6 +254,13 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// Whether the line has looked at everything it was asked to look at and
+    /// what is left in it stands at something (a wait not met).
+    pub(super) fn standing(&self) -> bool {
+        let state = self.lock();
+        !state.items.is_empty() && state.running.is_none() && state.served >= state.asked
+    }
+
     /// Waits until at most `most` submissions are in the line, or what is
     /// left of it stands at something.
     pub(super) fn wait_runs(&self, most: usize) {
@@ -598,6 +605,12 @@ impl Work for Job {
         let run = matches!(next, Job::Run(..));
         match next {
             Job::Run(_, more, then) => {
+                // Room at once for all that may still be taken along: the
+                // lists grew part by part, moved each time.
+                if lists.capacity() < most_lists {
+                    lists.reserve(most_lists.saturating_sub(lists.len()).max(more.len()));
+                    order.reserve(most_lists.saturating_sub(order.len()).max(then.len()));
+                }
                 parts.push(order.len());
                 order.extend(then.into_iter().map(|i| i + lists.len()));
                 lists.extend(more);
@@ -637,6 +650,7 @@ impl Work for Job {
                     Some(host) => host.execute_late(lists, order),
                     None => drop(lists),
                 }
+                crate::host::title_handed(1);
                 QUEUED.fetch_sub(1, Relaxed);
             }
             Job::Joined(queue, lists, order, parts, signals) => {
@@ -650,6 +664,7 @@ impl Work for Job {
                     None => drop(lists),
                 }
                 // (A part that had no list is one all the same.)
+                crate::host::title_handed(1 + parts.len() as u64);
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 for (fence, value) in signals {
                     if !crate::host::late_signal(fence, value) {
@@ -663,6 +678,8 @@ impl Work for Job {
                 }
             }
             Job::Present(texture, overlay, shown) => {
+                // (0 unless the present below sends its copy as a flight.)
+                crate::host::PRESENT_FLOWN.store(0, Relaxed);
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
@@ -673,6 +690,11 @@ impl Work for Job {
                     });
                     super::show_planes(&texture.texture, state, over, shown);
                 }
+                // Every present the title made is counted, made or not
+                // (`crate::host::card_behind` waits for them by number).
+                crate::host::present_sent(crate::host::PRESENT_FLOWN.load(Relaxed));
+                crate::host::title_handed(1);
+                crate::host::title_frame_handed();
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
@@ -846,7 +868,9 @@ pub(super) fn submit(this: This, lists: &[This]) {
     room(before + runs);
 }
 
-/// Waits for room in the line, with `queued` submissions in it.
+/// Waits for room in the line, with `queued` submissions in it; then, with
+/// `VICTORY_TITLE_AHEAD`, until the card is close enough behind the title
+/// (`crate::host::title_ahead_wait`).
 fn room(queued: u64) {
     if queued > runs_most() as u64 {
         let began = Instant::now();
@@ -854,6 +878,7 @@ fn room(queued: u64) {
         LANE.wait_runs(runs_most());
         STATS[ROOM].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
+    crate::host::title_ahead_wait(|| QUEUED.load(Relaxed), || LANE.standing());
 }
 
 /// What a submission of `lists` is in the line.
@@ -918,10 +943,16 @@ pub(super) fn present(
 ) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
+    // This present's number, as the line counts the presents it sends.
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    let asked = ASKED.fetch_add(1, Relaxed) + 1;
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
+    // And, with presents paced by the card, for the card to have run the
+    // frame that many presents back (`crate::host::card_frames`).
+    crate::host::card_behind(asked);
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 

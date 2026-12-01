@@ -75,6 +75,13 @@ use crate::shadow::Shadow;
 /// The landing tells the guards (`crate::watch::landing`), so a texture
 /// made from older bytes is made again. This is why stage 2 is its own.
 pub(super) fn stage() -> u32 {
+    // Diagnostics: `VICTORY_CARD_STEPS` among the switches of `VICTORY_AB`,
+    // stage 2 in its phases and none in the others, to compare the two on
+    // the same play.
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARD_STEPS") {
+        return if on { 2 } else { 0 };
+    }
     static STAGE: OnceLock<u32> = OnceLock::new();
     *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
         Some("1") => 1,
@@ -108,7 +115,11 @@ const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads,
 
 /// The bytes of our buffer between reading and writing: what one submission
 /// may do this way (each place read once, however many fills take it).
-const BETWEEN: u64 = 4 << 20;
+/// (1 MiB: the deck scene's fills are some 200 a frame over five or six
+/// places of at most 32 KiB; a submission that needs more waits as before.
+/// Smaller than the 4 MiB it was because buffers now rest before they are
+/// used again, [`RESTING`], and more of them are alive at once.)
+const BETWEEN: u64 = 1 << 20;
 
 /// The most steps of a submission done this way.
 const MOST: usize = 12288;
@@ -174,9 +185,8 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
 
 /// The destinations of copies done here that have not landed.
 pub(super) fn copies(line: &Line) -> Vec<Writer> {
-    if stage() < 2 {
-        return Vec::new();
-    }
+    // (Without card steps there are none, unless they were just turned off
+    // while some were in the air: then those count until they land.)
     let flying = line.line.iter().filter_map(|l| match l {
         Late::Run(flight) => flight.own.as_ref(),
         _ => None,
@@ -413,10 +423,14 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
-    let mut does = Vec::new();
+    // Room for every step at once: a frame's 20,000 refreshes came in one by
+    // one, and the two lists grew by copying themselves a dozen times a
+    // submission (3 % of the submitting thread, sampled 2026-11-28).
+    let most: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
+    let mut does = Vec::with_capacity(most);
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(most);
     for list in runs {
         for (i, step) in list.deferred().copies.iter().enumerate() {
             does.push(match step {
@@ -556,7 +570,14 @@ fn record(
         }
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
-    let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    // Read as constants, and as raw bytes through the slots' twins: with
+    // renderer port 5 (`crate::port_cbv`) translated shaders read a table's
+    // constant buffer through a raw shader view, which the constant buffer
+    // state alone does not make the copy's bytes visible to.
+    let constants = source
+        | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     let mut barriers = vec![transition(between, dest, constants)];
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
@@ -602,8 +623,47 @@ struct Own {
 // lands it, then nobody until it is taken out of `POOL`).
 unsafe impl Send for Own {}
 
-/// Those that have landed: closed, their steps dropped.
+/// Those that have landed and may be used again: closed, their steps dropped.
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
+
+/// Those that have landed, each with the number every submission begun or
+/// queued when it landed has (`crate::host::submissions`, `crate::queue::queued`):
+/// they go back to [`POOL`] once those have landed too.
+///
+/// Why: a fill's descriptor slot is made to show our buffer at an offset
+/// (`To::Slot`), and the slot is not the submission's alone but its title
+/// list's: a list that waits for memory values is cut into parts, each a
+/// submission of its own (`crate::list::detach_parts`), and a table made in
+/// one part is used again by the draws of the later parts (`crate::draw`'s
+/// tables made afresh are the list's, its dynamic slots go with its last
+/// part). Put back in the pool as soon as its own submission had landed, the
+/// buffer could be filled anew by the next submission's steps while a later
+/// part of the list, still waiting in the line, had yet to run: its draws
+/// would read another fill's bytes as their constants. On the CPU the same
+/// fill goes into the list's own upload memory, which stays the list's until
+/// its last part has run.
+///
+/// Suspected for the one-frame stretched objects and measured: not their
+/// cause (deck scene, card steps on, A/B by 20 s, run R2: 18 frames in 3,238
+/// without the rest, 9 in 3,206 with it; the cause was `crate::host`'s
+/// in-place reads before landing). Kept: the reuse it prevents is wrong.
+static RESTING: Mutex<Vec<(u64, Own)>> = Mutex::new(Vec::new());
+
+/// Since the start: lists of ours put to rest, and taken from the pool.
+static RESTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether lists of ours rest ([`RESTING`]) before they are used again
+/// (`VICTORY_CARD_REST=0`: back to the pool when their submission has landed,
+/// as before; with `VICTORY_AB` in diagnostics builds, on and off while the
+/// title runs).
+fn rests() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARD_REST") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REST").is_none_or(|v| v != "0"))
+}
 
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
@@ -637,12 +697,21 @@ impl Taken {
         })
     }
 
-    /// The submission has run and landed: the list and its buffer are free.
+    /// The submission has run and landed: the list is free, and the buffer
+    /// once nothing that may still read it through a slot is left to run
+    /// ([`RESTING`]).
     pub(super) fn landed(self) {
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+        if !rests() {
+            POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+            return;
+        }
+        let (started, _) = crate::host::submissions();
+        let after = started + crate::queue::queued();
+        RESTED[0].fetch_add(1, Ordering::Relaxed);
+        RESTING.lock().unwrap_or_else(|e| e.into_inner()).push((after, self.own));
     }
 }
 
@@ -686,7 +755,18 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let mut behind = None;
+        let chosen = match plan(&does, stage(), placed_order(), &mut behind) {
+            Ok(chosen) => chosen,
+            Err(why) => {
+                #[cfg(feature = "diagnostics")]
+                if why == BEHIND_PLACED {
+                    note_behind(&does, &steps, runs, behind);
+                }
+                let _ = behind;
+                return Err(why);
+            }
+        };
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -861,6 +941,23 @@ impl Host {
 
     /// A list of ours open for recording, and its buffer.
     fn own_list(&self) -> Option<Own> {
+        // Those whose readers have all landed are free again ([`RESTING`]).
+        {
+            let (_, finished) = crate::host::submissions();
+            let mut resting = RESTING.lock().unwrap_or_else(|e| e.into_inner());
+            if resting.iter().any(|(after, _)| *after <= finished) {
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let mut i = 0;
+                while i < resting.len() {
+                    if resting[i].0 <= finished {
+                        pool.push(resting.swap_remove(i).1);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        RESTED[1].fetch_add(1, Ordering::Relaxed);
         let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
         if let Some(own) = pooled {
             own.list.reset();
@@ -871,6 +968,76 @@ impl Host {
         let list = self.new_list().ok()?;
         Some(Own { list, between })
     }
+}
+
+/// Diagnostics: what [`plan`] found in the way of steps done on the card
+/// behind a copy at its place ([`BEHIND_PLACED`]) since the last frame-rate
+/// line, by (the copy's destination, its bytes, its source, what stands in its
+/// way and how, what that reads, its bytes, whether in the copy's own list,
+/// steps between them): how often.
+#[cfg(feature = "diagnostics")]
+type Behind = std::collections::HashMap<(usize, usize, usize, &'static str, usize, usize, bool, usize), u64>;
+#[cfg(feature = "diagnostics")]
+static BEHIND: Mutex<Option<Behind>> = Mutex::new(None);
+
+/// Diagnostics: notes what [`plan`] refused for [`BEHIND_PLACED`] (`behind`:
+/// the copy at its place and the first taken step in its way).
+#[cfg(feature = "diagnostics")]
+fn note_behind(does: &[Does], steps: &[(usize, usize)], runs: &[&HostList], behind: Option<(usize, usize)>) {
+    let Some((p, i)) = behind else {
+        let mut all = BEHIND.lock().unwrap_or_else(|e| e.into_inner());
+        *all.get_or_insert_with(Default::default).entry((0, 0, 0, "none found behind it", 0, 0, false, 0)).or_default() += 1;
+        return;
+    };
+    let Does::Placed { dst, src, len } = does[p] else {
+        return;
+    };
+    let (kind, from, bytes) = match does[i] {
+        Does::Copy { dst: d, src: s, len: n, .. } => {
+            let how = if meet((s, s + n), (dst, dst + len)) {
+                "a copy reading what it writes"
+            } else if meet((d, d + n), (dst, dst + len)) {
+                "a copy writing over what it writes"
+            } else {
+                "a copy writing what it reads"
+            };
+            (how, s, n)
+        }
+        Does::Fill { src: s, len: n, .. } => {
+            let to = match fill_to(runs, steps[i]) {
+                Some(FillTo::Slot(..)) => "a fill of a table's constants reading what it writes",
+                Some(FillTo::Buffer(_)) => "a fill of a buffer reading what it writes",
+                None => "a fill reading what it writes",
+            };
+            (to, s, n)
+        }
+        _ => ("another step", 0, 0),
+    };
+    let same = steps[p].0 == steps[i].0;
+    let between = if same { steps[i].1.saturating_sub(steps[p].1) } else { usize::MAX };
+    let mut all = BEHIND.lock().unwrap_or_else(|e| e.into_inner());
+    *all.get_or_insert_with(Default::default).entry((dst, len, src, kind, from, bytes, same, between)).or_default() += 1;
+}
+
+/// Diagnostics: where the thread that lands flights spends the part of a
+/// landing that the frame line calls "read-backs and lists", per flight
+/// (`crate::host`'s `relay_land`): its read-backs, its plan for copies in the
+/// card's memory, the list of ours ([`Taken::landed`]), the in-place check,
+/// its lists' descriptor tables, the rest of the flight let go; then the
+/// texture read-backs among the first. Microseconds since the last frame
+/// line, and the longest one.
+#[cfg(feature = "diagnostics")]
+static LANDING: [[std::sync::atomic::AtomicU64; 2]; 7] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 7];
+
+/// Diagnostics: [`LANDING`]'s part `which` took from `since` until now; now.
+#[cfg(feature = "diagnostics")]
+pub(super) fn landing_part(which: usize, since: std::time::Instant) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    let us = (now - since).as_micros() as u64;
+    LANDING[which][0].fetch_add(us, Ordering::Relaxed);
+    LANDING[which][1].fetch_max(us, Ordering::Relaxed);
+    now
 }
 
 /// Diagnostics: the copies and fills done on the card since the last
@@ -901,17 +1068,75 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let resting = RESTING.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let drained = DRAINED.swap(0, Ordering::Relaxed) as f64 / frames;
+    let [waits, waited_us] = [0, 1].map(|i| SEND_WAITED[i].swap(0, Ordering::Relaxed));
+    let [title_waits, title_us, title_gave_up, title_stuck] = [0, 1, 2, 3].map(|i| TITLE_WAITED[i].swap(0, Ordering::Relaxed));
+    let (bounds, bounded) = (TITLE_BOUND.swap(0, Ordering::Relaxed), TITLE_BOUND_N.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "submissions that waited for the card before going to it (VICTORY_SEND_WAIT) per frame: {:.2}, {:.2} ms waiting; \
+         the title's submits that waited for the card to come closer (VICTORY_TITLE_AHEAD): {:.2}, {:.2} ms waiting, {:.2} gave up, \
+         {:.2} let go over the bound with the line standing; bound {:.1} on average, {:.1} submissions a frame",
+        waits as f64 / frames,
+        waited_us as f64 / 1e3 / frames,
+        title_waits as f64 / frames,
+        title_us as f64 / 1e3 / frames,
+        title_gave_up as f64 / frames,
+        title_stuck as f64 / frames,
+        if bounded > 0 { bounds as f64 / bounded as f64 } else { 0.0 },
+        PER_FRAME.load(Ordering::Relaxed) as f64 / 16.0,
+    );
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
+         copies, {:.1} KB; {:.2} submissions refused and waited; {drained:.2} submissions the card's queue was drained before \
+         (VICTORY_CARD_DRAIN={}); lists of ours with their buffer: {resting} resting until later parts of their title lists have \
+         run, {pooled} free ({} put to rest and {} taken since the start)",
         stage(),
         d[0],
         d[1],
         d[2] / 1024.0,
         d[3],
+        u8::from(card_drain()),
+        RESTED[0].load(Ordering::Relaxed),
+        RESTED[1].load(Ordering::Relaxed),
     );
     #[cfg(feature = "diagnostics")]
     {
+        let l: Vec<(f64, u64)> = LANDING
+            .iter()
+            .map(|[us, most]| (us.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames, most.swap(0, Ordering::Relaxed)))
+            .collect();
+        tracing::info!(
+            "landing's read-backs and lists per frame, ms (the longest one, us): read-backs {:.2} ({}; of them texture read-backs \
+             {:.2}, {}), plans for copies in the card's memory {:.2} ({}), lists of ours {:.2} ({}), in-place check {:.2} ({}), \
+             descriptor tables {:.2} ({}), the rest of the flights let go {:.2} ({})",
+            l[0].0,
+            l[0].1,
+            l[6].0,
+            l[6].1,
+            l[1].0,
+            l[1].1,
+            l[2].0,
+            l[2].1,
+            l[3].0,
+            l[3].1,
+            l[4].0,
+            l[4].1,
+            l[5].0,
+            l[5].1,
+        );
+        let behind = BEHIND.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let mut behind: Vec<_> = behind.into_iter().collect();
+        behind.sort_unstable_by_key(|(_, n)| std::cmp::Reverse(*n));
+        for ((dst, len, src, kind, from, bytes, same, between), n) in behind.into_iter().take(6) {
+            tracing::info!(
+                "refused behind a copy at its place, per frame: {:.2} for the copy of {len:#x} bytes to {dst:#x} from {src:#x}: {kind} \
+                 ({bytes:#x} bytes at {from:#x}), {}",
+                n as f64 / frames,
+                if same { format!("in the copy's own list, {between} steps behind it") } else { "in a later list".to_owned() },
+            );
+        }
         let r: Vec<f64> = place::READERS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if r.iter().any(|&n| n > 0.0) {
             tracing::info!(

@@ -102,6 +102,13 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 /// Whether the staging allocator may commit a brand-new OS upload buffer
 /// (reusing existing free ranges in already-committed pool blocks stays open
 /// whenever `admit_texture_pass` is true).
+///
+/// Commit alone said yes with RAM all but gone: a block of upload memory is
+/// RAM the system cannot page out, and commit was 43 GB free while 572 MB of
+/// RAM were (the title's own pages then went to the page file, read back at
+/// thousands a second). So free RAM counts too (`VICTORY_STAGING_RAM=0`:
+/// commit alone, as before): a new block for prefetch only with 1.5 GiB of
+/// RAM free, for a bake with 512 MiB.
 pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if !on() {
         return true;
@@ -110,7 +117,33 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    has_growth_reserve(sample_commit(now), bake) && (!staging_ram() || has_ram_reserve(sample_physical(now), bake))
+}
+
+fn staging_ram() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_RAM").is_none_or(|v| v != "0"))
+}
+
+fn has_ram_reserve(physical: u64, bake: bool) -> bool {
+    physical >= if bake { 512 * MIB } else { 1536 * MIB }
+}
+
+static NEXT_PHYSICAL_SAMPLE: AtomicU64 = AtomicU64::new(0);
+static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Free RAM, asked at most every 32 ms (as [`sample_commit`]).
+fn sample_physical(now: u64) -> u64 {
+    let next = NEXT_PHYSICAL_SAMPLE.load(Ordering::Relaxed);
+    if now >= next
+        && NEXT_PHYSICAL_SAMPLE
+            .compare_exchange(next, now.saturating_add(32), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        && let Some(status) = memory_status()
+    {
+        AVAILABLE_PHYSICAL.store(status.ullAvailPhys, Ordering::Relaxed);
+    }
+    AVAILABLE_PHYSICAL.load(Ordering::Relaxed)
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -207,6 +240,14 @@ mod tests {
             assert_eq!(has_upload_reserve(commit, false), lookahead);
             assert_eq!(has_growth_reserve(commit, false), growth);
         }
+    }
+
+    #[test]
+    fn staging_growth_needs_free_ram_too() {
+        assert!(!has_ram_reserve(572 * MIB, false));
+        assert!(has_ram_reserve(572 * MIB, true));
+        assert!(!has_ram_reserve(400 * MIB, true));
+        assert!(has_ram_reserve(2 * GIB, false));
     }
 
     #[test]

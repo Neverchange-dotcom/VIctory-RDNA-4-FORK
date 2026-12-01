@@ -8,11 +8,15 @@
 //!   most of the picture does not move;
 //! - lone blocks: blocks found in neither neighbour, wherever the camera may
 //!   have moved them, while the neighbours' blocks there are found in each
-//!   other (a blip while the camera moves).
+//!   other (a blip while the camera moves);
+//! - returns: blocks that changed some frames ago (2 to [`GAP_MOST`]) and
+//!   now show again what they showed before that, while most of the picture
+//!   stands still: something gone for a few frames and back (an object, a
+//!   plant, a shadow that vanished and came back).
 //!
 //! `VICTORY_POP_FOLDER=<folder>`: the three pictures around a frame with
-//! blips (at most 200 times) are saved there, 640 wide; with
-//! `VICTORY_POP_ALL=1` every frame's is.
+//! blips (at most 200 times, and 400 more for big ones) are saved there, 640
+//! wide; with `VICTORY_POP_ALL=1` every frame's is.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -199,8 +203,8 @@ pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
         flown,
         ms: crate::host::now_ms(),
         causes: crate::descriptor::host::pop_causes(),
-        phase: usize::from(crate::ab::pick("VICTORY_KEEP_SHOWN").unwrap_or(false))
-            + 2 * usize::from(crate::ab::pick("VICTORY_UPLOAD_AHEAD").unwrap_or(false)),
+        // The A/B phase (`crate::ab`): whichever switches the run changes.
+        phase: (crate::ab::bits_now() as usize) % PHASES,
     };
     let _ = to.send(job);
 }
@@ -215,7 +219,71 @@ struct Seen {
     still: u64,
     lone: u64,
     lone_frames: u64,
+    /// Frames with [`BIG`] blocks or more of blips or of lone blocks: most of
+    /// the picture otherwise for one frame (an object stretched over the
+    /// camera, a pass that drew nothing).
+    big: u64,
+    /// Blocks that came back after 2 to [`GAP_MOST`] frames gone
+    /// ([`returns`]), frames with any, and frames with [`RETURNS_MANY`] or more.
+    returns: u64,
+    return_frames: u64,
+    big_returns: u64,
 }
+
+/// A frame where this many blocks come back is one where many things came
+/// back at once.
+const RETURNS_MANY: usize = 8;
+
+/// A frame with this many blocks of blips (or lone blocks) is a big one.
+const BIG: usize = 40;
+
+/// The most frames something may be gone and count as come back ([`returns`]).
+const GAP_MOST: usize = 12;
+
+/// Of the newest picture of `last` (each with its change against the one
+/// before it): the blocks that come back, each with how many frames it was
+/// gone. A block that changes now comes back if the last frame it changed
+/// before, 2 to [`GAP_MOST`] frames ago, is `t`, and it now shows again what
+/// the frame before `t` showed. Nothing while much of the picture changes
+/// (a cut, the camera moving).
+fn returns(last: &VecDeque<Picture>) -> Vec<(usize, usize)> {
+    let n = last.len().saturating_sub(1);
+    if n < 3 {
+        return Vec::new();
+    }
+    let now = &last[n];
+    if now.changed.is_empty() {
+        return Vec::new();
+    }
+    let moving = now.changed.iter().filter(|&&d| d > CHANGED).count();
+    if moving * 4 > now.changed.len() {
+        return Vec::new();
+    }
+    // Per frame `t`, the picture before it against now (made when needed).
+    let mut against: Vec<Option<Vec<f32>>> = vec![None; n + 1];
+    let mut out = Vec::new();
+    for b in 0..now.changed.len() {
+        if now.changed[b] <= CHANGED {
+            continue;
+        }
+        let lowest = n.saturating_sub(GAP_MOST).max(1);
+        let Some(t) = (lowest..n - 1).rev().find(|&t| last[t].changed.get(b).is_some_and(|&d| d > CHANGED)) else {
+            continue;
+        };
+        // Nothing in the gap may be a cut either.
+        if last[t].changed.iter().filter(|&&d| d > CHANGED).count() * 4 > last[t].changed.len() {
+            continue;
+        }
+        let d = against[t].get_or_insert_with(|| differ(&last[t - 1].rgb, &now.rgb));
+        if d[b] < STAYED {
+            out.push((b, n - t));
+        }
+    }
+    out
+}
+
+/// A/B phases counted apart (`crate::ab`: up to four switches).
+const PHASES: usize = 16;
 
 struct Picture {
     frame: u64,
@@ -313,9 +381,11 @@ fn save(p: &mut Picture) {
 fn watch(from: &mpsc::Receiver<Job>) {
     let all = std::env::var_os("VICTORY_POP_ALL").is_some_and(|v| v == "1");
     let mut last: VecDeque<Picture> = VecDeque::new();
-    let mut seen: [Seen; 4] = Default::default();
+    let mut seen: [Seen; PHASES] = Default::default();
     let mut told = crate::host::now_ms();
     let mut sets = 0;
+    let mut big_sets = 0;
+    let mut returns_saved = 0;
     while let Ok(job) = from.recv() {
         while crate::host::submissions().1 < job.flown {
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -347,10 +417,44 @@ fn watch(from: &mpsc::Receiver<Job>) {
         if all && let Some(p) = last.back_mut() {
             save(p);
         }
-        if last.len() > 4 {
+        if last.len() > GAP_MOST + 2 {
             last.pop_front();
         }
-        if let [first, before, now, after] = last.make_contiguous() {
+        // Something gone for a few frames, back in the newest one.
+        let back = returns(&last);
+        if !back.is_empty() {
+            let newest = last.len() - 1;
+            let longest = back.iter().map(|r| r.1).max().unwrap_or(0);
+            let p = &last[newest];
+            let side = &mut seen[p.phase];
+            side.returns += back.len() as u64;
+            side.return_frames += 1;
+            side.big_returns += u64::from(back.len() >= RETURNS_MANY);
+            let mut gaps: Vec<usize> = back.iter().map(|r| r.1).collect();
+            gaps.sort_unstable();
+            gaps.dedup();
+            tracing::info!(
+                "pop watch: frame {} at {:.2} s: {} blocks came back after 2-{GAP_MOST} frames gone (gaps {gaps:?}), blocks {:?}",
+                p.frame,
+                p.ms as f64 / 1e3,
+                back.len(),
+                back.iter().map(|r| r.0).take(24).collect::<Vec<_>>()
+            );
+            // The last frame before it went, the first without it, and now.
+            if back.len() >= 2 && returns_saved < 200 {
+                returns_saved += 1;
+                let gone = newest - longest;
+                if gone >= 1 {
+                    save(&mut last[gone - 1]);
+                    save(&mut last[gone]);
+                }
+                save(&mut last[newest]);
+            }
+        }
+        let len = last.len();
+        if len >= 4
+            && let [first, before, now, after] = &mut last.make_contiguous()[len - 4..]
+        {
             let (blips, steps) = judge(&before.rgb, &now.rgb, &after.rgb, &before.changed);
             let side = &mut seen[now.phase];
             side.frames += 1;
@@ -361,6 +465,7 @@ fn watch(from: &mpsc::Receiver<Job>) {
             let lone = lone(&before.half, &now.half, &after.half);
             side.lone += lone.len() as u64;
             side.lone_frames += u64::from(!lone.is_empty());
+            side.big += u64::from(blips >= BIG || lone.len() >= BIG);
             if blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 0) {
                 let since: Vec<u64> = now.causes.iter().zip(&first.causes).map(|(a, b)| a.saturating_sub(*b)).collect();
                 tracing::info!(
@@ -369,7 +474,15 @@ fn watch(from: &mpsc::Receiver<Job>) {
                     now.ms as f64 / 1e3
                 );
             }
-            if (blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 2)) && sets < 200 {
+            // (Big frames have a count of their own, so that small blips do
+            // not use up the pictures before them.)
+            let big = blips >= BIG || lone.len() >= BIG;
+            if big && big_sets < 400 {
+                big_sets += 1;
+                save(before);
+                save(now);
+                save(after);
+            } else if (blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 2)) && sets < 200 {
                 sets += 1;
                 save(before);
                 save(now);
@@ -378,18 +491,45 @@ fn watch(from: &mpsc::Receiver<Job>) {
         }
         if crate::host::now_ms().saturating_sub(told) > 5000 {
             told = crate::host::now_ms();
+            // Day or night in the title (the stretched objects come by day):
+            // the brightness of the newest picture's top right corner (sky in
+            // the deck scene) and of the whole picture.
+            if let Some(p) = last.back() {
+                let mean = |xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, step: usize| {
+                    let (mut sum, mut n) = (0u64, 0u64);
+                    for y in ys.step_by(step) {
+                        for x in xs.clone().step_by(step) {
+                            let at = (y * WIDE + x) * 3;
+                            sum += p.rgb[at..at + 3].iter().map(|&v| u64::from(v)).sum::<u64>();
+                            n += 3;
+                        }
+                    }
+                    sum as f64 / n.max(1) as f64
+                };
+                tracing::info!(
+                    "pop watch: brightness at {:.1} s: sky corner {:.1}, whole picture {:.1}",
+                    p.ms as f64 / 1e3,
+                    mean(WIDE - 120..WIDE, 0..40, 1),
+                    mean(0..WIDE, 0..HIGH, 4),
+                );
+            }
             for (n, s) in seen.iter().enumerate().filter(|(_, s)| s.frames > 0) {
                 tracing::info!(
-                    "pop watch, since the start, A/B VICTORY_KEEP_SHOWN {} VICTORY_UPLOAD_AHEAD {}: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks)",
-                    n & 1,
-                    n >> 1,
+                    "pop watch, since the start, A/B phase {n} on [{}]: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks), {} big frames ({BIG}+ blocks, {:.1} per 1000 frames); came back after 2-{GAP_MOST} frames gone: {} blocks in {} frames, {} frames with {RETURNS_MANY}+ ({:.1} per 1000 frames)",
+                    crate::ab::names(n as u32),
                     s.frames,
                     s.blip_frames,
                     s.blips,
                     s.still,
                     s.steps,
                     s.lone_frames,
-                    s.lone
+                    s.lone,
+                    s.big,
+                    s.big as f64 * 1000.0 / s.frames as f64,
+                    s.returns,
+                    s.return_frames,
+                    s.big_returns,
+                    s.big_returns as f64 * 1000.0 / s.frames as f64
                 );
             }
         }
@@ -423,6 +563,42 @@ mod tests {
         assert_eq!(judge(&a, &picture(0), &picture(0), &quiet), (0, None));
         // What moved just before is no step either.
         assert_eq!(judge(&a, &b, &b, &vec![9.0; quiet.len()]), (0, Some(0)));
+    }
+
+    /// The pictures as the watch keeps them, each with its change.
+    fn kept(pictures: &[Vec<u8>]) -> VecDeque<Picture> {
+        let mut last: VecDeque<Picture> = VecDeque::new();
+        for (i, rgb) in pictures.iter().enumerate() {
+            let changed = last.back().map(|p| differ(&p.rgb, rgb)).unwrap_or_default();
+            last.push_back(Picture {
+                frame: i as u64,
+                ms: 0,
+                causes: [0; 4],
+                phase: 0,
+                rgb: rgb.clone(),
+                half: Vec::new(),
+                changed,
+                saved: false,
+            });
+        }
+        last
+    }
+
+    #[test]
+    fn something_gone_for_a_few_frames_and_back_is_a_return() {
+        let a = picture(100);
+        let mut gone = picture(100);
+        patch(&mut gone, 7, 5, 0);
+        // Gone for three frames, back in the fifth.
+        let back = returns(&kept(&[a.clone(), a.clone(), gone.clone(), gone.clone(), gone.clone(), a.clone()]));
+        assert_eq!(back, vec![(5 * (WIDE / BLOCK) + 7, 3)]);
+        // Gone and not back: none; a blip (one frame): not this count's.
+        assert!(returns(&kept(&[a.clone(), a.clone(), gone.clone(), gone.clone(), gone.clone()])).is_empty());
+        assert!(returns(&kept(&[a.clone(), a.clone(), a.clone(), gone.clone(), a.clone()])).is_empty());
+        // Something new that stays: none.
+        let mut other = picture(100);
+        patch(&mut other, 7, 5, 200);
+        assert!(returns(&kept(&[a.clone(), a.clone(), gone.clone(), gone, other])).is_empty());
     }
 
     #[test]

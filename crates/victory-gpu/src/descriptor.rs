@@ -1186,10 +1186,115 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
+    let mut resource = *resource;
+    if !shape_exact() {
+        unfilled(unordered, &mut resource, &mut rest);
+    }
     (
-        (unordered, *resource, rest),
+        (unordered, resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
+}
+
+/// Whether placed views keep every word of their descriptions in their
+/// shapes (`VICTORY_SHAPE_EXACT=1`), filler included, as before.
+fn shape_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHAPE_EXACT").is_some_and(|v| v == "1"))
+}
+
+/// Clears the words of a placed view's shape that are no part of what the
+/// view is: the title leaves there what its stack held, so views alike got
+/// shapes of their own. The shapes ran full (4,194,304 of them, the most a
+/// record can number) within 20 minutes of every play of 2026-11-29, and
+/// every placed view after that was a table entry kept for the run (21
+/// million of them, 9.6 GB, in run PLAY3: the process at 43 GB on a PC of
+/// 31 GB). Cleared:
+/// - the resource description's padding (words 1 and 13), which
+///   `crate::resource::texture_at` already leaves out of its key;
+/// - the view description's padding and the words of its union its
+///   dimension does not use (the host makes its view from the used ones);
+/// - the console words after the address (12 to 15 of the view: nothing on
+///   the host reads them).
+fn unfilled(unordered: bool, resource: &mut [u32; 14], rest: &mut [u32; 14]) {
+    resource[1] = 0;
+    resource[13] = 0;
+    // The words of the view's union in use from its start, by dimension
+    // (`D3D12_SHADER_RESOURCE_VIEW_DESC`: format, dimension, mapping,
+    // padding, the union from word 4; `D3D12_UNORDERED_ACCESS_VIEW_DESC`:
+    // format, dimension, the union from word 2).
+    let dimension = rest[1];
+    let used = if unordered {
+        match dimension {
+            1 => Some(2 + 7),     // buffer: first element (2), count, stride, counter offset (2), flags
+            2 | 6 => Some(2 + 1), // 1D: mip; 2D multisampled: one unused word
+            3 | 8 => Some(2 + 3), // 1D array: mip, first, size; 3D: mip, first, size
+            4 | 7 => Some(2 + 2), // 2D: mip, plane; 2D multisampled array: first, size
+            5 => Some(2 + 4),     // 2D array: mip, first, size, plane
+            _ => None,
+        }
+    } else {
+        rest[3] = 0;
+        match dimension {
+            1 => Some(4 + 5),             // buffer: first element (2), count, stride, flags
+            2 | 8 | 9 => Some(4 + 3),     // 1D, 3D, cube: mip, levels, clamp
+            3 | 10 => Some(4 + 5),        // 1D array, cube array
+            4 => Some(4 + 4),             // 2D: mip, levels, plane, clamp
+            5 => Some(4 + 6),             // 2D array
+            6 => Some(4 + 1),             // 2D multisampled
+            7 | 11 => Some(4 + 2),        // 2D multisampled array; a ray-tracing structure's address
+            _ => None,
+        }
+    };
+    if let Some(used) = used {
+        for w in &mut rest[used.min(10)..10] {
+            *w = 0;
+        }
+    }
+    for w in &mut rest[10..] {
+        *w = 0;
+    }
+}
+
+/// Diagnostics: of the first [`SHAPE_PROBE`] shapes, the distinct ones there
+/// would be with each word of the shape left out in turn (the resource
+/// description's 14 words, then the view's 14): a word whose count is below
+/// the shapes' varies between views alike in all else. Logged once.
+#[cfg(feature = "diagnostics")]
+const SHAPE_PROBE: usize = 1 << 16;
+
+#[cfg(feature = "diagnostics")]
+static SHAPE_WORDS: std::sync::Mutex<Option<Vec<std::collections::HashSet<u64>>>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+fn probe_shape(shape: &Shape, made: usize) {
+    use std::hash::{Hash, Hasher};
+    if made > SHAPE_PROBE {
+        return;
+    }
+    let mut sets = SHAPE_WORDS.lock().unwrap_or_else(|e| e.into_inner());
+    let sets = sets.get_or_insert_with(|| vec![std::collections::HashSet::new(); 28]);
+    for (w, set) in sets.iter_mut().enumerate() {
+        let (u, mut r, mut d) = *shape;
+        if w < 14 {
+            r[w] = 0;
+        } else {
+            d[w - 14] = 0;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (u, r, d).hash(&mut h);
+        set.insert(h.finish());
+    }
+    if made == SHAPE_PROBE {
+        let counts: Vec<usize> = sets.iter().map(|s| s.len()).collect();
+        tracing::info!(
+            shapes = made,
+            exact = shape_exact(),
+            "placed view shapes with each word left out in turn (resource words 0-13, then view words 0-9 and 12-15): {counts:?}"
+        );
+        sets.clear();
+        sets.shrink_to_fit();
+    }
 }
 
 /// The record words that name the view of placed memory at `address` with
@@ -1211,6 +1316,8 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        #[cfg(feature = "diagnostics")]
+        probe_shape(&shape, self.shapes.len());
         Some(at)
     }
 
@@ -1982,8 +2089,15 @@ mod tests {
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        // Without the filler a shape leaves out (`unfilled`), so that the
+        // view read back is the one written.
+        if !shape_exact() {
+            (resource[1], resource[13], desc[3]) = (0, 0, 0);
+            desc[12..].fill(0);
+        }
+        let resource = resource;
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,
@@ -2021,6 +2135,48 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    /// Placed views alike but for the filler the title leaves in their
+    /// descriptions share one shape (`unfilled`); what the host makes its
+    /// view from is kept.
+    #[test]
+    fn filler_makes_no_shapes() {
+        if !inline() || shape_exact() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        // A 2D texture (dimension 3) of 64x64, format 28; a 2D view of it
+        // (dimension 4): format, dimension, mapping, padding, then mip,
+        // levels, plane, clamp; the address in words 10 and 11.
+        let mut resource = [3, 0, 0, 0, 64, 0, 64, 65537, 28, 1, 0, 261, 0x30_0000, 0x5ee1];
+        let mut desc = [28, 4, 5768, 0, 0, 1, 0, 0, 0, 0, 0x4940_0000, 0xd, 0, 0, 0, 0];
+        // (Counted by this resource: other tests make shapes meanwhile.)
+        let mut plain = resource;
+        (plain[1], plain[13]) = (0, 0);
+        let mine = || VIEWS.read().unwrap().shapes.iter().filter(|s| !s.0 && s.1 == plain).count();
+        let before = mine();
+        for n in 0..64u32 {
+            (resource[1], resource[13]) = (n, 0x7ffc_0000 | n);
+            (desc[3], desc[8], desc[9], desc[12], desc[15]) = (n, n, n + 1, n, n);
+            create_placed_srv(null, &resource, &desc, at);
+            let Some(View::Placed(false, r, d)) = view(at) else {
+                panic!("not a placed view");
+            };
+            assert_eq!((r[0], r[4], r[6], r[8], r[11]), (3, 64, 64, 28, 261));
+            assert_eq!((r[1], r[13]), (0, 0));
+            assert_eq!(d[..3], [28, 4, 5768]);
+            assert_eq!(d[4..8], [0, 1, 0, 0]);
+            assert_eq!((d[3], d[8], d[9], d[12], d[15]), (0, 0, 0, 0, 0));
+            assert_eq!((d[10], d[11]), (0x4940_0000, 0xd));
+        }
+        assert_eq!(mine(), before + 1, "one shape for 64 views alike");
+        // A word the view uses makes another shape: another mip.
+        desc[4] = 1;
+        create_placed_srv(null, &resource, &desc, at);
+        assert_eq!(mine(), before + 2);
     }
 
     /// A released resource's views go stale; the same view of a new

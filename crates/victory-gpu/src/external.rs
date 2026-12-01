@@ -56,6 +56,55 @@ pub fn finish_submitted() {
     crate::host::settle_for_fence();
 }
 
+/// What a host library that generates frames between the title's presents
+/// (AMD's frame generation, `victory-hle` `fidelityfx`) is asked by the
+/// window's presenter: the swap chain, made by it for the window, and a call
+/// right before each present of the title's.
+pub struct FrameGeneration {
+    /// A swap chain for `hwnd` (the window's handle as a number) with the
+    /// description `desc`, presenting through `queue`; `None`: the presenter
+    /// makes its own as without frame generation.
+    pub swap_chain: fn(
+        hwnd: isize,
+        desc: &windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1,
+        queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+    ) -> Option<windows::Win32::Graphics::Dxgi::IDXGISwapChain3>,
+    /// Right before the title's frame is presented on `swap_chain` (one the
+    /// library made), `width` by `height` in `format`.
+    pub before_present: fn(
+        swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3,
+        width: u32,
+        height: u32,
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    ),
+}
+
+static FRAME_GENERATION: std::sync::OnceLock<FrameGeneration> = std::sync::OnceLock::new();
+
+/// Registers the library that generates frames ([`FrameGeneration`]); once,
+/// before the first present.
+pub fn set_frame_generation(hooks: FrameGeneration) {
+    let _ = FRAME_GENERATION.set(hooks);
+}
+
+static GENERATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The library of [`FrameGeneration`] made one frame of its own (shown
+/// between two of the title's); counted for the window's caption.
+pub fn frame_generated() {
+    GENERATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Frames [`frame_generated`] counted since the start.
+pub(crate) fn frames_generated() -> u64 {
+    GENERATED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The registered [`FrameGeneration`], if any.
+pub(crate) fn frame_generation() -> Option<&'static FrameGeneration> {
+    FRAME_GENERATION.get()
+}
+
 /// Runs `f` with the host list behind the title list `list` (open for
 /// recording); `None` without one. What `f` binds (descriptor heaps, root
 /// signatures, pipeline) is replaced before the list's next draw or

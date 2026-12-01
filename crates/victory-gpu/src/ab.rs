@@ -44,6 +44,26 @@ pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
 }
 
+/// The switches that are on now, a bit each (0 without `VICTORY_AB`): for
+/// diagnostics that keep their counts by phase (`crate::popwatch`).
+pub(crate) fn bits_now() -> u32 {
+    BITS.load(Relaxed)
+}
+
+/// The names of the switches whose bits are set in `bits`.
+pub(crate) fn names(bits: u32) -> String {
+    asked().map_or(String::new(), |asked| {
+        asked
+            .switches
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| bits >> n & 1 != 0)
+            .map(|(_, s)| s.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
 /// What the run has seen of the phase under way.
 struct Phase {
     started: std::time::Instant,

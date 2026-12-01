@@ -158,6 +158,63 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
+/// Diagnostics: the copies [`alias`] recorded since the last frame line, by
+/// placed view (copies, the source), for the frame line: how many copies and
+/// of how many views (copies beyond one a view a frame are candidates to be
+/// left out when the source did not change in between).
+#[cfg(feature = "diagnostics")]
+static ALIAS_COPIES: Mutex<Option<HashMap<usize, (u64, usize)>>> = Mutex::new(None);
+
+/// Diagnostics: reads of such views that needed no copy since the last frame
+/// line (`VICTORY_ALIAS_CAST`: the view's host copy is the texture's own).
+#[cfg(feature = "diagnostics")]
+static ALIAS_SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+fn alias_copied(placed: usize, source: usize) {
+    let mut map = ALIAS_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(HashMap::new).entry(placed).or_insert((0, source)).0 += 1;
+}
+
+/// For the frame line: the alias copies per frame and the views they were of.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn alias_line(frames: f64) {
+    let shared = ALIAS_SHARED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if crate::resource::alias_cast() {
+        let tried = crate::resource::CAST_TRIED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        let missed = crate::resource::CAST_MISSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        tracing::info!(
+            "alias views read with no copy per frame (VICTORY_ALIAS_CAST): {:.1}; views given their texture's host copy \
+             since the start: {}, not given it {} (its copy not castable) and {} (no copy made); textures made castable {}, \
+             not for their flags {}, shape {}, starting state {} (last {:#x}), the host's refusal {}",
+            shared as f64 / frames,
+            crate::resource::CAST_SHARED.load(std::sync::atomic::Ordering::Relaxed),
+            missed[0],
+            missed[1],
+            tried[0],
+            tried[1],
+            tried[2],
+            tried[3],
+            tried[5],
+            tried[4],
+        );
+    }
+    let map = ALIAS_COPIES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    if map.is_empty() {
+        return;
+    }
+    let copies: u64 = map.values().map(|v| v.0).sum();
+    let sources: std::collections::HashSet<usize> = map.values().map(|v| v.1).collect();
+    tracing::info!(
+        "alias copies per frame (a view placed in another format in a texture the host writes): {:.1} copies of {:.1} views \
+         ({} views and {} sources since the last line)",
+        copies as f64 / frames,
+        map.len() as f64 / frames,
+        map.len(),
+        sources.len()
+    );
+}
+
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
@@ -180,6 +237,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     ) else {
         return false;
     };
+    // (`VICTORY_ALIAS_CAST`: the view's host copy is the texture's own, made
+    // castable to the view's format: nothing to copy; the caller moves it to
+    // the state the read needs, as for any texture.)
+    if windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from) {
+        // Its contents are the host's: no upload from title memory may go
+        // into it (that would be into the texture it shares).
+        host_written(placed);
+        #[cfg(feature = "diagnostics")]
+        ALIAS_SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
     let Some(host) = host() else { return false };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,6 +378,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     );
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    #[cfg(feature = "diagnostics")]
+    alias_copied(placed as usize, source as usize);
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
@@ -501,8 +571,10 @@ pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Relaxed), LET_GO[1].load(Relaxed)]
 }
 
-/// Lets go of the staging buffers no list recorded a use of for `IDLE_MS`
-/// and `IDLE_FRAMES` frames and no list holds: a staging buffer is system memory the size of its
+/// Lets go of the staging buffers no list recorded a use of for a time
+/// ([`crate::host::ram_idle_ms`], by free RAM) and a number of frames (4 under memory pressure,
+/// [`crate::residency::pressured`]; 300 otherwise) and no list holds: a
+/// staging buffer is system memory the size of its
 /// texture, kept so that an unchanged texture is not uploaded again, and
 /// those of textures no longer sampled were kept for the run (2,246 of
 /// them, 2.1 GB, at the end of run 24). The next list that samples such a
@@ -510,7 +582,9 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
-    const IDLE_FRAMES: u64 = 4;
+    // Under memory pressure, release staging buffers the GPU has finished
+    // using instead of waiting a fixed 300 frames (~20 s at 15 fps).
+    let idle_frames = if crate::residency::pressured() { 4 } else { 300 };
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_mut() else {
         return;
@@ -525,7 +599,7 @@ pub(crate) fn let_go_idle() {
     let (mut went, mut bytes) = (0u64, 0u64);
     map.retain(|_, s| {
         let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
+            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, idle_frames);
         if !keep {
             LET_GO[0].fetch_add(1, Relaxed);
             LET_GO[1].fetch_add(s.bytes, Relaxed);

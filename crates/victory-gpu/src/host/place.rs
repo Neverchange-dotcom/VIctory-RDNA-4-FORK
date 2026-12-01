@@ -46,6 +46,28 @@ pub(super) fn on() -> bool {
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
 
+/// Whether a fill of a table's constants that a copy at its place ahead of it
+/// in the list wrote takes the copy's source ([`HostList::placed_source`];
+/// `VICTORY_CARD_STEPS_FILL=1`, off by default; with `VICTORY_AB` in
+/// diagnostics builds, on and off while the title runs). Asked when the draw
+/// is recorded.
+pub(super) fn fill_from_source() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARD_STEPS_FILL").or_else(|| crate::ab::pick("VICTORY_CS_FIX")) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STEPS_FILL").is_some_and(|v| v == "1"))
+}
+
+/// The most steps looked through behind such a copy (the fills seen were
+/// 13 to 46 steps behind theirs).
+const PLACED_SINCE: usize = 4096;
+
+/// Since the last frame-rate line: fills that took a copy's source
+/// ([`HostList::placed_source`]).
+pub(super) static FROM_SOURCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Since the last frame-rate line: copies at their place, their bytes, those
 /// out of a host copy, and texture copies out of one.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -286,6 +308,7 @@ impl HostList {
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
         let mut deferred = self.deferred();
+        let at = deferred.copies.len();
         deferred.copies.push(Step::Placed(Placed {
             dst,
             src,
@@ -293,9 +316,74 @@ impl HostList {
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
         }));
+        deferred.placed_steps.push(at);
         deferred.title_written();
         self.changed_something();
         true
+    }
+
+    /// For a fill of a table's constants, `len` bytes at `at` recorded now:
+    /// where in title memory its bytes are at submission if a copy at its
+    /// place ahead of it in this list writes all of them out of memory the CPU
+    /// reads then (upload memory of the list takes its source, see the file)
+    /// and no step since writes them or that source ([`fill_from_source`]).
+    /// The fill takes them from there: what the copy will have put in place
+    /// when the draw runs. `None`: from `at`, as before.
+    ///
+    /// Why: the title copies a few hundred bytes of constants out of its ring
+    /// into the same place of a buffer every frame and draws with them in the
+    /// same list (run cs-D1: all 25 submissions refused for "a copy at its
+    /// place in a list writes what it reads", `card_steps`, were that). With
+    /// the copy of the frame before not landed yet, flights
+    /// may write those bytes: the fill was a step done on the card in front of
+    /// the lists, ahead of the copy it reads, so it was refused, and the
+    /// submission waited for every flight to land; in the multi-second stalls
+    /// for hundreds of milliseconds at a time. Taken out of the copy's source
+    /// (title memory as it is at submission, where the copy's own upload
+    /// memory is filled from in the same order of the steps) the fill reads
+    /// what the card's copy puts there, and nothing that flights write. It is
+    /// what the fill read without flights in the air: the copy put its source
+    /// into title memory at submission, ahead of the fill.
+    pub(crate) fn placed_source(&self, at: usize, len: usize) -> Option<usize> {
+        if len == 0 || !fill_from_source() {
+            return None;
+        }
+        let deferred = self.deferred();
+        let meets = |a: usize, n: usize, b: usize, m: usize| a < b + m && b < a + n;
+        // The last copy at its place that writes any of the bytes.
+        let index = deferred
+            .placed_steps
+            .iter()
+            .rev()
+            .copied()
+            .find(|&i| matches!(deferred.copies.get(i), Some(Step::Placed(p)) if meets(p.dst, p.len, at, len)))?;
+        let Some(Step::Placed(copy)) = deferred.copies.get(index) else {
+            return None;
+        };
+        // All of them, out of upload memory filled at submission.
+        if copy.from.is_none() || at < copy.dst || at + len > copy.dst + copy.len {
+            return None;
+        }
+        let src = copy.src + (at - copy.dst);
+        // Nothing since writes them, or the source, on the CPU or the card.
+        let since = &deferred.copies[index + 1..];
+        if since.len() > PLACED_SINCE {
+            return None;
+        }
+        for step in since {
+            let (from, n) = match step {
+                &Step::Copy(dst, _, n) => (dst, n),
+                Step::Placed(p) => (p.dst, p.len),
+                Step::GpuWrite(_, address, n) => (*address, *n),
+                Step::Run(_) => return None,
+                _ => continue,
+            };
+            if meets(from, n, at, len) || meets(from, n, src, len) {
+                return None;
+            }
+        }
+        FROM_SOURCE.fetch_add(1, Ordering::Relaxed);
+        Some(src)
     }
 
     /// For a copy of `[src, src + len)` into a texture: a buffer (readable by

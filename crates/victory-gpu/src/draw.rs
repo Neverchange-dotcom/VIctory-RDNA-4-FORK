@@ -201,6 +201,16 @@ fn bake_exact() -> bool {
 /// Whether a texture found changed with nothing to tell of it is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
+/// `VICTORY_RECHECK_SHARED=0`: a texture whose pages other addresses show is
+/// left after its last look ([`RECHECK_FRAMES`]), as before.
+fn recheck_shared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_SHARED").is_none_or(|v| v != "0"))
+}
+
+/// Frames between the looks [`recheck_shared`] keeps taking.
+const SHARED_RECHECK_FRAMES: u64 = 120;
+
 fn recheck_soon() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_SOON").is_none_or(|v| v != "0"))
@@ -210,7 +220,7 @@ fn recheck_soon() -> bool {
 /// then ([`bake_exact`]): those of notices (1 and 2), and the first looks
 /// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
 /// look reads 48 KiB, and a frame bakes up to sixteen times).
-const BAKE_AHEAD: [u64; 2] = [12, 2];
+const BAKE_AHEAD: [u64; 2] = [120, 30];
 
 /// What [`crate::descriptor::host::HostHeap::texture_news`] said when the
 /// pass before a bake last served all there was, plus one (0: it did not):
@@ -336,6 +346,11 @@ fn windows() -> bool {
 /// time) are not held up by waits of ours. Off: whether the title has ways
 /// to wait that do not pass through its lists' methods is not known.
 fn batches() -> u8 {
+    // Diagnostics: 2 against 1 while the title runs (`crate::ab`).
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_INDIRECT_BATCH") {
+        return if on { 2 } else { 1 };
+    }
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
@@ -532,6 +547,9 @@ fn mesh_kept(pipeline: usize) -> bool {
 
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// Draws of no vertices or no instances, left out, since the start.
+pub(crate) static EMPTY: AtomicU64 = AtomicU64::new(0);
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
@@ -731,7 +749,7 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
-const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+const RECHECK_FRAMES: [u64; 5] = [2, 6, 20, 60, 120];
 
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
@@ -1458,6 +1476,14 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
+        // A depth plane its twin is ahead of: given it now, before anything
+        // of the draw is set (the pass sets its own pipeline, heap, target,
+        // viewport, scissor and topology), then the title's set again.
+        if self.depth != 0 && list.plane_now(self.depth as This) {
+            self.replay(list);
+            // (Also a list without heaps: the pass set one of ours.)
+            self.host_heaps = [usize::MAX; 2];
+        }
         if !self.bind(list, p, false) {
             return false;
         }
@@ -2119,9 +2145,9 @@ impl State {
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
         let budget = if bake && left > 0 {
             // What a bake may read must be there now: up to 2 GiB.
-            (left, 2 << 30)
+            (left, 8u64 << 30)
         } else if first && early_ms > 0 {
-            (early_ms, 64 << 20)
+            (early_ms, 512 << 20)
         } else {
             return;
         };
@@ -2274,11 +2300,15 @@ impl State {
             std::env::var("VICTORY_TEXTURE_STAGE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok())
         });
         let per_frame = match asked {
-            Some(mb) => mb << 20,
+            Some(mb) => {
+                let requested = mb << 20;
+                // Low-memory limits apply even with an explicit STAGE_MB.
+                if crate::residency::limited_host_ram() { requested.min(256 << 20) } else { requested }
+            }
             None => {
                 let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
-                // (`VICTORY_RESIDENCY=1` with 32 GiB of RAM or less: 128 MiB.)
-                if crate::residency::limited_host_ram() { base.min(128 << 20) } else { base }
+                // (`VICTORY_RESIDENCY=1` with 32 GiB of RAM or less: 256 MiB.)
+                if crate::residency::limited_host_ram() { base.min(256 << 20) } else { base }
             }
         };
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -2326,7 +2356,7 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let baking = crate::texture::BAKING.get();
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 16384 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -2384,7 +2414,7 @@ impl State {
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let (per_frame, span) = if catchup && on_time >= 64 { (per_frame * 5, span * 5) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -2398,7 +2428,7 @@ impl State {
         // the system is short of memory, after the catch-up and early budgets;
         // not for a bake, which samples its textures at once.)
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
-        let bytes_at_most = if required || asked.is_some() {
+        let bytes_at_most = if required {
             bytes_at_most
         } else {
             crate::residency::prefetch_limit(
@@ -2448,6 +2478,17 @@ impl State {
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                        }
+                        // A texture whose pages are shown at other addresses
+                        // too is filled there, unseen here: it is looked at
+                        // every `SHARED_RECHECK_FRAMES` for the rest of the
+                        // run instead of left (one first uploaded empty
+                        // stayed invisible, run V1b: 10-53 a run were still
+                        // changing at the last look).
+                        None if recheck_shared()
+                            && !crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize).is_empty() =>
+                        {
+                            host.texture_slot_recheck(index, write, frame + SHARED_RECHECK_FRAMES, (at, len), print, looks, uploaded)
                         }
                         None => host.texture_slot_done(index, write, None),
                     }
@@ -2530,7 +2571,7 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
+            if !room && !required {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
@@ -2540,10 +2581,10 @@ impl State {
                         // (`most`), or until the card has room; the pass
                         // goes on, within a count that bounds one pass.
                         host.texture_slot_held(index, write, frame + most);
-                        if refused > 1024 {
+                        if refused > 4096 {
                             break;
                         }
-                    } else if refused > 256 {
+                    } else if refused > 1024 {
                         break;
                     }
                     continue;
@@ -2594,6 +2635,12 @@ impl State {
             };
             let texture = crate::resource::host_resource(resource);
             let title_fills = texture.is_some_and(crate::texture::title_written);
+            // No host copy for lack of memory: looked at again, not done
+            // (done, the slot stayed without its texture until written anew).
+            if texture.is_none() && crate::resource::host_short(resource) {
+                host.texture_slot_later(index, write, frame, most);
+                continue;
+            }
             if !title_fills {
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
@@ -3622,15 +3669,36 @@ impl State {
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {
-                            match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
-                                Some(shadow) => {
+                            let found = crate::shadow::find(address, u64::from(size));
+                            let in_place = found.as_ref().is_some_and(|s| s.in_place());
+                            match found {
+                                Some(shadow) if in_place => {
                                     if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
                                         crate::port_cbv::in_place(size);
+                                        // What flights write through a host copy
+                                        // reaches these bytes when they land
+                                        // (`crate::host`'s in-place wait).
+                                        list.note_in_place_read(address as usize, size as usize);
+                                        #[cfg(feature = "diagnostics")]
+                                        list.note_in_place_constants(address as usize, size);
                                         continue;
                                     }
                                     crate::port_cbv::copied(false);
                                 }
-                                None => crate::port_cbv::copied(true),
+                                // A host copy in the card's memory: the bytes
+                                // are read there, after the copy's refresh,
+                                // as a buffer view of a table is
+                                // (`crate::port_cbv::on_card_on`).
+                                Some(shadow) if crate::port_cbv::on_card_on() && shadow.carded() => {
+                                    let len = u64::from(size).min(shadow.left(address));
+                                    shadow.refresh(list, address, len);
+                                    if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                        crate::port_cbv::on_card(size);
+                                        continue;
+                                    }
+                                    crate::port_cbv::copied(true);
+                                }
+                                _ => crate::port_cbv::copied(true),
                             }
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
@@ -3638,7 +3706,10 @@ impl State {
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot);
+                        // Bytes a copy at its place ahead of this in the list
+                        // wrote: out of that copy's source (`VICTORY_CARD_STEPS_FILL`).
+                        let from = list.placed_source(address as usize, size as usize).unwrap_or(address as usize);
+                        list.defer_constants(to, from as *const u8, size as usize, slot);
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
@@ -3753,6 +3824,12 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        // Nothing to draw: nothing of it made ready either (its buffers,
+        // tables and textures are brought up to date by a draw that reads them).
+        if vertices == 0 || instances == 0 {
+            EMPTY.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -3862,6 +3939,10 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
+        if indices == 0 || instances == 0 {
+            EMPTY.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
         let lost = self.topology == RECTANGLES && !self.completes_rects();

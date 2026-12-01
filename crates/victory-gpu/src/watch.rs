@@ -763,6 +763,14 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+    // The submission's one asking stands ([`ask_once`]): what it does not
+    // hold is left to `writes`. Looked at first: the refreshes in front come
+    // here with thousands of ranges at every submission while it stands, and
+    // they were gathered and sorted (1 % of the submitting thread, sampled
+    // 2026-11-28) to be left at once.
+    if ranges.len() < 2 || journal().kept {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the

@@ -260,8 +260,14 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    // All alike (or nothing known): nothing to ask for, but for the
+    // submitting thread's own core (`VICTORY_LANE_CORE=1`). On a processor
+    // whose cores are all of one class and cache (Ryzen 9950X: 16 cores, 32
+    // threads) no thread ever asked, so `settle` never ran and the switch did
+    // nothing there. The submitting thread alone is noted then: `settle`
+    // gives it one core's two threads and the rest of the process the others
+    // (the other threads that ask are told nothing, as before).
+    if fast.is_empty() && !(what == "victory-submit" && lane_core() && *of > 0) {
         return;
     }
     // SAFETY: our own thread; the handle stays open.

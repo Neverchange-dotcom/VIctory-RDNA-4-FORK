@@ -1446,6 +1446,18 @@ thread_local! {
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Puts this thread's translation modes back to their defaults. The `with_*`
+/// helpers set them around a translation and put them back after it, which a
+/// panic in between skips: a host that catches the panic and goes on with the
+/// next translation on the same thread would lower it in the last mode tried.
+pub(crate) fn reset_thread_modes() {
+    NEEDS.with(|n| n.borrow_mut().clear());
+    LOCAL_WAVES.set(false);
+    LOCAL_ANY.set(false);
+    FIRST_HALF_PAIRS.set(false);
+    MASK_OPS_ON_NUMBERS.set(false);
+}
+
 /// As [`with_local_waves`], with every other use of a lane mask as a number
 /// and every lane read and write taken per host wave too: the program runs
 /// as it would on a console of 32-lane waves, lanes numbered 0..31 or
@@ -2244,7 +2256,7 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let mut off = self.s.m.i32(a.offset);
-        if let Some(d) = a.dynamic {
+        for d in a.dynamic.into_iter().chain(a.more) {
             let d = self.i32_of(d)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
@@ -2971,7 +2983,7 @@ impl<'a> Lower<'a> {
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
-            Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
+            Input::GroupInfo => return self.group_info(),
             Input::MeshGroup => {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
@@ -5275,6 +5287,33 @@ impl<'a> Lower<'a> {
         if self.x.native.wave64 { 64 } else { 32 }
     }
 
+    /// Compute: the thread-group info SGPR (`COMPUTE_PGM_RSRC2.TG_SIZE_EN`): the
+    /// group's wave count in bits 0-5 and the index of the thread's wave in the
+    /// group in bits 6-11, as Mesa's ACO reads them (`s_and_b32 .., 0x3f` for the
+    /// subgroup count, `s_bfe_u32 .., 0x60006` for the subgroup id). The wave is
+    /// the console's: the thread's flat index in the group (relabelled to console
+    /// lanes where the program reads other lanes, so the same in a whole host
+    /// wave) over the console wave size. In entry code, which every thread runs.
+    // shortcut: bits 12-31 (the ordered-append term's high bits, the first-wave
+    // flag) read 0; no program seen reads them.
+    fn group_info(&mut self) -> Val {
+        let [x, y, z] = self.s.threads.expect("compute");
+        let wave = self.wave();
+        let count = (x * y * z).div_ceil(wave).min(0x3F);
+        let flat = if self.console_lanes || self.halves.is_some() {
+            self.console_thread()
+        } else {
+            self.mesh_thread()
+        };
+        let e = self.s.entry;
+        let shift = self.s.m.i32(wave.trailing_zeros());
+        let index = self.s.m.bin(e, Bin::LShr, flat, shift);
+        let six = self.s.m.i32(6);
+        let index = self.s.m.bin(e, Bin::Shl, index, six);
+        let count = self.s.m.i32(count);
+        Val::I32(self.s.m.bin(e, Bin::Or, index, count))
+    }
+
     fn lane_index(&mut self) -> V {
         if self.s.mesh.is_some() {
             // The console's lane: mesh code reads no other lanes, so host
@@ -6236,7 +6275,10 @@ impl<'a> Lower<'a> {
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
-        let wide = name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64");
+        let wide = name.ends_with("_b64")
+            || name.ends_with("_u64")
+            || name.ends_with("_i64")
+            || name == "s_bitreplicate_b64_b32";
         if wide {
             let hi = dst_code.and_then(|c| inst.write(Reg::S(c + 1)));
             let nonzero = |l: &mut Self, a: V, b: V| {
@@ -6353,6 +6395,58 @@ impl<'a> Lower<'a> {
                     self.set(hi, Val::I32(rh));
                     let s = nonzero(self, rl, rh);
                     self.set(scc, Val::Bit(s));
+                    Ok(())
+                }
+                "s_bfm_b64" => {
+                    // ((1 << s0[5:0]) - 1) << s1[5:0], in 64 bits.
+                    let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                    let i64t = self.s.m.int(64);
+                    self.s.flags |= flags::INT64;
+                    let k63 = self.s.m.i32(63);
+                    let a = self.s.m.bin(c, Bin::And, a, k63);
+                    let b = self.s.m.bin(c, Bin::And, b, k63);
+                    let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
+                    let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
+                    let one = self.s.m.int_const(i64t, 1);
+                    let m = self.s.m.bin(c, Bin::Shl, one, a);
+                    let m = self.s.m.bin(c, Bin::Sub, m, one);
+                    let r = self.s.m.bin(c, Bin::Shl, m, b);
+                    let k32 = self.s.m.int_const(i64t, 32);
+                    let rl = self.s.m.cast(c, Cast::Trunc, r, self.s.t.i32);
+                    let rh = self.s.m.bin(c, Bin::LShr, r, k32);
+                    let rh = self.s.m.cast(c, Cast::Trunc, rh, self.s.t.i32);
+                    self.set(lo, Val::I32(rl));
+                    self.set(hi, Val::I32(rh));
+                    Ok(())
+                }
+                "s_bitreplicate_b64_b32" => {
+                    // Bit i of the source is bits 2i and 2i+1 of the result:
+                    // its low 16 bits make the low dword, the rest the high.
+                    let a = src32(self, 0)?;
+                    let spread = |l: &mut Self, x: V| {
+                        let mut x = x;
+                        for (sh, m) in [
+                            (8, 0x00FF_00FF),
+                            (4, 0x0F0F_0F0F),
+                            (2, 0x3333_3333),
+                            (1, 0x5555_5555),
+                        ] {
+                            let (sh, m) = (l.s.m.i32(sh), l.s.m.i32(m));
+                            let t = l.s.m.bin(c, Bin::Shl, x, sh);
+                            let t = l.s.m.bin(c, Bin::Or, x, t);
+                            x = l.s.m.bin(c, Bin::And, t, m);
+                        }
+                        let one = l.s.m.i32(1);
+                        let t = l.s.m.bin(c, Bin::Shl, x, one);
+                        l.s.m.bin(c, Bin::Or, x, t)
+                    };
+                    let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                    let al = self.s.m.bin(c, Bin::And, a, low);
+                    let ah = self.s.m.bin(c, Bin::LShr, a, k16);
+                    let rl = spread(self, al);
+                    let rh = spread(self, ah);
+                    self.set(lo, Val::I32(rl));
+                    self.set(hi, Val::I32(rh));
                     Ok(())
                 }
                 "s_mov_b64" => {
@@ -6525,6 +6619,22 @@ impl<'a> Lower<'a> {
                 let n = self.s.m.bin(c, Bin::Sub, z, a);
                 (self.s.m.select(c, neg, n, a), None)
             }
+            "s_absdiff_i32" => {
+                // |S0 - S1| (wrapping), SCC = result != 0.
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let d = self.s.m.bin(c, Bin::Sub, a, b);
+                let z = self.s.m.i32(0);
+                let neg = self.s.m.cmp(c, pred::SLT, d, z);
+                let n = self.s.m.bin(c, Bin::Sub, z, d);
+                (self.s.m.select(c, neg, n, d), None)
+            }
+            "s_sext_i32_i8" | "s_sext_i32_i16" => {
+                // The low byte (half) sign-extended; SCC is left alone.
+                let a = src32(self, 0)?;
+                let k = self.s.m.i32(if name == "s_sext_i32_i8" { 24 } else { 16 });
+                let t = self.s.m.bin(c, Bin::Shl, a, k);
+                (self.s.m.bin(c, Bin::AShr, t, k), None)
+            }
             "s_bitset0_b32" | "s_bitset1_b32" => {
                 // Sets (clears) bit src[4:0] of the destination it reads.
                 let old = self.operand(inst, dst.as_ref().ok_or("a missing operand")?)?;
@@ -6549,6 +6659,27 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.bin(c, Bin::Shl, one, a);
                 let m = self.s.m.bin(c, Bin::Sub, m, one);
                 (self.s.m.bin(c, Bin::Shl, m, b), None)
+            }
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                // The low (or high) halves of the two sources, the first's
+                // in the low half of the result.
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let (k16, low, high) = (
+                    self.s.m.i32(16),
+                    self.s.m.i32(0xFFFF),
+                    self.s.m.i32(0xFFFF_0000),
+                );
+                let a = if name == "s_pack_hh_b32_b16" {
+                    self.s.m.bin(c, Bin::LShr, a, k16)
+                } else {
+                    self.s.m.bin(c, Bin::And, a, low)
+                };
+                let b = if name == "s_pack_ll_b32_b16" {
+                    self.s.m.bin(c, Bin::Shl, b, k16)
+                } else {
+                    self.s.m.bin(c, Bin::And, b, high)
+                };
+                (self.s.m.bin(c, Bin::Or, a, b), None)
             }
             _ => return Err(name),
         };
@@ -7347,7 +7478,7 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let mut addr = self.s.m.i32(a.offset);
-        if let Some(value) = a.dynamic {
+        for value in a.dynamic.into_iter().chain(a.more) {
             let mut d = self.i32_of(value)?;
             // A term held per lane reached the address through
             // `v_readfirstlane_b32`: the first lane's.
@@ -7790,6 +7921,10 @@ impl<'a> Lower<'a> {
                     Some(v) => Some(self.i32_of(v)?),
                     None => None,
                 };
+                if let (Some(d), Some(v)) = (x, address.more) {
+                    let m = self.i32_of(v)?;
+                    x = Some(self.s.m.bin(self.cur, Bin::Add, d, m));
+                }
                 if let Some(bias) = self.root_bias(address.param) {
                     x = Some(match x {
                         Some(d) => self.s.m.bin(self.cur, Bin::Add, d, bias),
@@ -8214,12 +8349,31 @@ impl<'a> Lower<'a> {
         if !heap {
             return Ok(None);
         }
-        let key = (self.cur, *load, *first);
+        self.host_slot_word(*load, *first, false).map(Some)
+    }
+
+    /// [`Self::slot_word`] of the descriptor at dword `first` of what the
+    /// load at `load` reads from a table or the heap (a global load's when
+    /// `fetched`), in the current block.
+    fn host_slot_word(&mut self, load: Site, first: u8, fetched: bool) -> Result<V, Why> {
+        let key = (self.cur, load, first);
         if let Some(&v) = self.strides.get(&key) {
-            return Ok(Some(v));
+            return Ok(v);
         }
+        let slot = if fetched {
+            self.fetched_index(load, first, false)?
+        } else {
+            self.heap_index(load, first, false)?
+        };
+        let v = self.slot_word_at(slot);
+        self.strides.insert(key, v);
+        Ok(v)
+    }
+
+    /// The host's [`super::shader::SLOT_STRIDES`] word at heap slot `slot`
+    /// (uniform or not), read in the current block.
+    fn slot_word_at(&mut self, slot: V) -> V {
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -8241,9 +8395,86 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        let v = self.as_int(f);
-        self.strides.insert(key, v);
-        Ok(Some(v))
+        self.as_int(f)
+    }
+
+    /// Whether every descriptor a per-lane choice `src` may pick is one
+    /// loaded from a table or the heap (so has a slot in
+    /// [`super::shader::SLOT_STRIDES`]).
+    fn lane_leaves_in_heap(&self, src: &Source, depth: u32) -> bool {
+        match src {
+            Source::Loaded { load, .. } | Source::Fetched { load, .. } => self
+                .scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| matches!(p.root, RootType::Table | RootType::ResourceHeap)),
+            Source::Lanes { args, .. } | Source::Select { args, .. } if depth > 0 => {
+                args.len() == 2 && args.iter().all(|a| self.lane_leaves_in_heap(a, depth - 1))
+            }
+            Source::LanePhi { args, .. } if depth > 0 => args
+                .iter()
+                .flatten()
+                .all(|a| self.lane_leaves_in_heap(a, depth - 1)),
+            _ => false,
+        }
+    }
+
+    /// The bytes per element of the buffer descriptor `src` as the console's
+    /// hardware multiplies an index by them, where no used-resource entry
+    /// gives a stride lowering can use: a descriptor built in the code holds
+    /// it in dword 1 (bits 16-29), one loaded from a table or the heap has
+    /// it in the host's table by heap slot ([`super::shader::SLOT_STRIDES`],
+    /// 0 for no buffer view: the index then adds nothing, as on the console).
+    /// None for other descriptors.
+    fn descriptor_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        let (load, first, fetched) = match *src {
+            // No stride among the bits the code sets: it is in what the
+            // code took the address from, which is not known here. Read at
+            // stride 0, every lane would read the first element (as before
+            // the host table's strides, the access is not translated).
+            Source::Built { bits, .. } if bits >> 16 & 0x3FFF == 0 => {
+                return Err("a structured buffer of unknown stride");
+            }
+            // A swizzled buffer (dword 1 bits 30-31: the hardware interleaves
+            // elements by the index stride) or one that adds the lane's id
+            // to the index (dword 3 bit 23, ADD_TID_ENABLE): not index times
+            // stride, so not translated (the scratch and ring buffers).
+            Source::Built { bits, words, .. } if bits >> 30 != 0 || words[1] >> 23 & 1 != 0 => {
+                return Err("a swizzled structured buffer");
+            }
+            Source::Built { bits, .. } => return Ok(Some(self.s.m.i32(bits >> 16 & 0x3FFF))),
+            Source::Loaded { load, first } => (load, first, false),
+            Source::Fetched { load, first } => (load, first, true),
+            // A descriptor each lane picks for itself (a waterfall loop over
+            // bone or instance buffers, or a choice between table entries):
+            // the stride of the slot each lane reads, from the host's table
+            // at that lane's heap index. Left at no stride, every lane read
+            // element 0 (skinned and moving objects collapsed to one vertex's
+            // transform and stretched).
+            Source::Lanes { .. } | Source::Select { .. } | Source::LanePhi { .. } => {
+                if !self.lane_leaves_in_heap(src, 4) {
+                    return Ok(None);
+                }
+                let Ok(slot) = self.lane_heap_index(src, false) else {
+                    return Ok(None);
+                };
+                let word = self.slot_word_at(slot);
+                let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+                return Ok(Some(self.s.m.bin(self.cur, Bin::And, word, bits)));
+            }
+            _ => return Ok(None),
+        };
+        let heap = self
+            .scalar
+            .get(&load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .is_some_and(|p| matches!(p.root, RootType::Table | RootType::ResourceHeap));
+        if !heap {
+            return Ok(None);
+        }
+        let word = self.host_slot_word(load, first, fetched)?;
+        let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+        Ok(Some(self.s.m.bin(self.cur, Bin::And, word, bits)))
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -8320,6 +8551,13 @@ impl<'a> Lower<'a> {
             .ok_or("an untracked descriptor load")?;
         match self.x.native.layout.get(a.param).map(|p| p.root) {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
+            _ if a.param == crate::resource::MEMORY => {
+                return Err("a per-lane descriptor loaded from title memory");
+            }
+            _ if a.param == crate::resource::CODE => {
+                return Err("a per-lane descriptor loaded from the code");
+            }
+            Some(RootType::Descriptor) => return Err("a per-lane descriptor loaded through a root view"),
             _ => return Err("a descriptor outside the heaps"),
         }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
@@ -8360,6 +8598,10 @@ impl<'a> Lower<'a> {
             .ok_or("an untracked descriptor load")?;
         match self.x.native.layout.get(a.param).map(|p| p.root) {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
+            // (Which of these it is says what to look at next.)
+            _ if a.param == crate::resource::MEMORY => return Err("a descriptor loaded from title memory"),
+            _ if a.param == crate::resource::CODE => return Err("a descriptor loaded from the code"),
+            Some(RootType::Descriptor) => return Err("a descriptor loaded through a root view"),
             _ => return Err("a descriptor outside the heaps"),
         }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
@@ -9046,6 +9288,34 @@ impl<'a> Lower<'a> {
                     }
                     _ => self.med3(a, bb, cc),
                 };
+                float(self, r)
+            }
+            "v_ldexp_f32" => {
+                // src0 × 2^src1, as three exact power-of-two products (each
+                // factor a normal float): past ±276 the result is 0 or
+                // infinite whatever the rest.
+                // shortcut: a denormal step between the products may round
+                // twice, and the host may flush denormals.
+                let a = f(self, 0)?;
+                let n = s(self, 1)?;
+                let (lo, hi) = (self.s.m.i32(-276i32 as u32), self.s.m.i32(276));
+                let below = self.s.m.cmp(c, pred::SLT, n, lo);
+                let n = self.s.m.select(c, below, lo, n);
+                let above = self.s.m.cmp(c, pred::SGT, n, hi);
+                let n = self.s.m.select(c, above, hi, n);
+                let (k1, k2) = (self.s.m.i32(1), self.s.m.i32(2));
+                let n1 = self.s.m.bin(c, Bin::AShr, n, k2);
+                let rest = self.s.m.bin(c, Bin::Sub, n, n1);
+                let n2 = self.s.m.bin(c, Bin::AShr, rest, k1);
+                let n3 = self.s.m.bin(c, Bin::Sub, rest, n2);
+                let (bias, k23) = (self.s.m.i32(127), self.s.m.i32(23));
+                let mut r = a;
+                for e in [n1, n2, n3] {
+                    let e = self.s.m.bin(c, Bin::Add, e, bias);
+                    let e = self.s.m.bin(c, Bin::Shl, e, k23);
+                    let scale = self.as_float(e);
+                    r = self.s.m.bin(c, Bin::Mul, r, scale);
+                }
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
@@ -10617,6 +10887,13 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.bin(c, Bin::Mul, a, b);
                 self.s.m.bin(c, Bin::Add, m, d)
             }
+            "v_mad_u32_u16" => {
+                // The 16-bit halves op_sel picks, multiplied, plus src2.
+                let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+                let d = s(self, 2)?;
+                let m = self.s.m.bin(c, Bin::Mul, a, b);
+                self.s.m.bin(c, Bin::Add, m, d)
+            }
             "v_sad_u8" | "v_sad_hi_u8" | "v_sad_u16" | "v_sad_u32" | "v_msad_u8" => {
                 // src2 plus the sum of the unsigned differences |a - b| of
                 // the operands' bytes, halves or whole dwords, wrapping at 32
@@ -11577,9 +11854,6 @@ impl<'a> Lower<'a> {
             // float format (the console converts by the view's format).
             // One channel goes into a view the program also counts in.
             let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
-                return Err("an image store of some channels");
-            }
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
@@ -11616,12 +11890,30 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
-            let mut vals = Vec::new();
+            // The data holds the channels the mask selects, in order; the
+            // hardware writes only those and the texel keeps its other
+            // channels ("missing components get 0" in the ISA guides is
+            // about the data VGPRs, not the texel). Zeroing them cleared
+            // the G-buffer's roughness in alpha (white eye reflections).
+            let partial = *dmask != 0xF;
+            // An integer view the program counts in is read as floats here:
+            // only its one-channel store (above) is known to be right.
+            if partial && self.is_counter(src) {
+                return Err("an image store of some channels to a counter");
+            }
+            let mut vals: Vec<Option<V>> = Vec::new();
+            let mut p = 0u8;
             for k in 0..4u8 {
+                if *dmask >> k & 1 == 0 {
+                    vals.push(None);
+                    continue;
+                }
                 // d16: two f16 channels per VGPR, low half first.
+                let k = p;
+                p += 1;
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
-                vals.push(if *d16 {
+                vals.push(Some(if *d16 {
                     let mut x = self.i32_of(v)?;
                     if k % 2 == 1 {
                         let k16 = self.s.m.i32(16);
@@ -11632,10 +11924,39 @@ impl<'a> Lower<'a> {
                         .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
                 } else {
                     self.float_of(v)?
-                });
+                }));
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
+            let vals: Vec<V> = if partial {
+                // Our declarations have four channels: the texel is read
+                // first and the channels the mask leaves out keep their old
+                // values. shortcut: the read and the write are not one
+                // atomic operation (another lane storing to the same texel
+                // in between is lost).
+                self.s.flags |= flags::TYPED_UAV_LOADS;
+                let mut largs = vec![h, iu];
+                largs.extend(&cs);
+                largs.extend([iu, iu, iu]);
+                let res_ret = self.s.t.res_ret;
+                let old = self.s.op(
+                    self.cur,
+                    "textureLoad.f32",
+                    Attr::ReadOnly,
+                    res_ret,
+                    66,
+                    &largs,
+                );
+                vals.into_iter()
+                    .enumerate()
+                    .map(|(ch, x)| match x {
+                        Some(x) => x,
+                        None => self.s.m.extract(self.cur, old, ch as u32),
+                    })
+                    .collect()
+            } else {
+                vals.into_iter().map(|x| x.expect("all four channels")).collect()
+            };
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);
@@ -12269,7 +12590,9 @@ impl<'a> Lower<'a> {
         // min and max, exchange; compare-exchange apart.
         let atomic = match name.strip_prefix("buffer_atomic_") {
             None => None,
-            Some("add") => Some(0),
+            // Subtraction adds the two's complement (the old value returned
+            // is the same).
+            Some("add" | "sub") => Some(0),
             Some("and") => Some(1),
             Some("or") => Some(2),
             Some("xor") => Some(3),
@@ -12404,6 +12727,19 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // A structured buffer whose stride no used-resource entry gives (none,
+        // or not whole dwords): the stride the console's descriptor holds
+        // ([`Self::descriptor_stride`]), raw bytes at the element's byte.
+        // (A raw buffer by index, stride 1, is read at the byte as it is below.)
+        if let Some(element) = index
+            && !typed
+            && used.is_none_or(|u| u.stride != 1)
+            && let Some(stride) = self.descriptor_stride(src)?
+        {
+            let at = self.s.m.bin(c, Bin::Mul, element, stride);
+            off = self.s.m.bin(c, Bin::Add, at, off);
+            index = None;
+        }
         if self.root_address(src).is_some() {
             // Title memory by address: the byte in the host copy from here on.
             if let Some(element) = index {
@@ -12515,7 +12851,11 @@ impl<'a> Lower<'a> {
         }
         if let Some(op) = atomic {
             let d = data.as_ref().ok_or("buffer atomic data")?;
-            let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
+            let mut vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
+            if name == "buffer_atomic_sub" {
+                let zero = self.s.m.i32(0);
+                vals[0] = self.s.m.bin(c, Bin::Sub, zero, vals[0]);
+            }
             let (h, coords) = match index {
                 // A raw buffer (stride 1) read by index: the index is the byte.
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
@@ -12606,16 +12946,25 @@ impl<'a> Lower<'a> {
                 vals = wide;
             }
             let mut args = Vec::new();
+            let mut partial = None;
             let (op, name) = if typed {
                 // shortcut: typed stores are taken to write all four channels
                 // of a float format.
-                if count != 4 || *offen || *offset != 0 {
-                    return Err("a typed buffer store of some channels or at an offset");
+                if *offen || *offset != 0 {
+                    return Err("a typed buffer store at an offset");
                 }
-                args.push(self.handle(site, src, false, (10 | u, 0x409))?);
-                args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
+                let h = self.handle(site, src, false, (10 | u, 0x409))?;
+                let element = index.unwrap_or(self.s.m.i32(0));
+                args.push(h);
+                args.extend([element, iu]);
                 for x in vals {
                     args.push(self.as_float(x));
+                }
+                if count < 4 {
+                    // Fewer channels: the element's others are read first
+                    // and written back unchanged (in the guard, see below).
+                    // shortcut: the read and the write are not one atomic step.
+                    partial = Some((h, element));
                 }
                 (69, "bufferStore.f32")
             } else {
@@ -12648,6 +12997,24 @@ impl<'a> Lower<'a> {
                 args.push(self.s.m.i32(4));
             }
             let at = self.begin_guarded(guard);
+            if let Some((h, element)) = partial {
+                self.s.flags |= flags::TYPED_UAV_LOADS;
+                let res_ret = self.s.t.res_ret;
+                let old = self.s.op(
+                    self.cur,
+                    "bufferLoad.f32",
+                    Attr::ReadOnly,
+                    res_ret,
+                    68,
+                    &[h, element, iu],
+                );
+                let kept: Vec<V> = (count..4)
+                    .map(|ch| self.s.m.extract(self.cur, old, ch))
+                    .collect();
+                // After the handle, the two coordinates and the channels given.
+                let pos = 3 + count as usize;
+                args.splice(pos..pos, kept);
+            }
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
             self.end_guarded(at, &[]);

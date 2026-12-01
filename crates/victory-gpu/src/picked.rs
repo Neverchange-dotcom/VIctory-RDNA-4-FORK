@@ -56,6 +56,11 @@ pub(crate) fn on() -> bool {
 /// no refresh sends title memory over it while a flight may write it, and
 /// not landed), 2 (landed too).
 fn stage() -> u8 {
+    // Diagnostics: 1 against 0 while the title runs (`crate::ab`).
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PICKED_WRITES") {
+        return u8::from(on);
+    }
     static STAGE: OnceLock<u8> = OnceLock::new();
     *STAGE.get_or_init(|| match std::env::var("VICTORY_PICKED_WRITES").as_deref() {
         Ok("1") => 1,

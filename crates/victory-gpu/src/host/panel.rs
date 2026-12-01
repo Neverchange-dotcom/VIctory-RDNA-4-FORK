@@ -1,5 +1,5 @@
 //! Diagnostics: the run's numbers on the picture (`VICTORY_PANEL=1`; off by
-//! default; F3 shows and hides it while our window has the focus): a sleek
+//! default; F8 shows and hides it while our window has the focus): a sleek
 //! dark HUD in the upper left corner with large coloured FPS, live frame-time
 //! graph, GPU/VRAM/RAM stats and per-core CPU bars, so that a screenshot
 //! carries them. Made again twice a second from the counters of the frame-rate
@@ -8,12 +8,12 @@
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F7, VK_F8};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
@@ -26,7 +26,7 @@ const GLYPH: (u32, u32) = (5, 7);
 
 /// Logical canvas dimensions (1x at <=1600p, 2x at 4K).
 const BASE_W: u32 = 540;
-const BASE_H: u32 = 354;
+const BASE_H: u32 = 374;
 
 /// How many recent frames the live frame-time graph keeps.
 const HISTORY: usize = 172;
@@ -64,18 +64,117 @@ fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
-/// F3 was pressed since the last call, with one of our windows in front.
-fn pressed() -> bool {
-    static DOWN: AtomicBool = AtomicBool::new(false);
-    // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
-        return false;
-    }
+/// Presses of F7 and F8 not yet taken by [`pressed`], counted by [`watch_keys`].
+static PRESSES: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// The keys [`watch_keys`] watches, in the order of [`PRESSES`].
+const KEYS: [u16; 2] = [VK_F7, VK_F8];
+
+/// One of our windows is in front.
+fn ours_in_front() -> bool {
     let mut process = 0;
     // SAFETY: plain queries; room for the answer.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
     process == std::process::id()
+}
+
+/// Starts (once) a thread of ours that looks at F7 and F8 every 10 ms. Asked
+/// only once a frame, a tap (50-100 ms down) fell between two frames at the
+/// title's 10-20 frames a second, or in a hitch of hundreds of ms, and was
+/// never seen. (`GetAsyncKeyState`'s "pressed since" bit cannot be used: the
+/// title's keyboard asks it for every key each frame and clears it.)
+fn watch_keys() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-hotkeys".into()).spawn(|| {
+            let mut was = [false; KEYS.len()];
+            loop {
+                for (i, key) in KEYS.iter().enumerate() {
+                    // SAFETY: a plain query.
+                    let down = unsafe { GetAsyncKeyState(i32::from(*key)) } < 0;
+                    if down && !was[i] && ours_in_front() {
+                        PRESSES[i].fetch_add(1, Ordering::Relaxed);
+                    }
+                    was[i] = down;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+    });
+}
+
+/// `key` was pressed since the last call, with one of our windows in front.
+fn pressed(key: u16) -> bool {
+    watch_keys();
+    KEYS.iter()
+        .position(|k| *k == key)
+        .is_some_and(|i| PRESSES[i].swap(0, Ordering::Relaxed) > 0)
+}
+
+/// How long the panel stays up after F7 while F8 has it hidden.
+const TOAST: Duration = Duration::from_secs(2);
+
+/// FSR 4K presets by index: 0 is off.
+const FSR_NAMES: [&str; 4] = ["OFF", "QUALITY", "BALANCED", "PERFORMANCE"];
+const FSR_SIZES: [&str; 4] = ["", "2560X1440", "2258X1270", "1920X1080"];
+const FSR_FILE_NAMES: [&str; 4] = ["0", "quality", "balanced", "performance"];
+
+/// The preset this run was launched with.
+fn fsr_launched() -> u8 {
+    static AT: OnceLock<u8> = OnceLock::new();
+    *AT.get_or_init(|| {
+        let set = std::env::var("VICTORY_FSR_4K").unwrap_or_default().trim().to_ascii_lowercase();
+        FSR_FILE_NAMES.iter().skip(1).position(|n| *n == set).map_or(0, |i| i as u8 + 1)
+    })
+}
+
+/// The preset F7 chose for the next launch.
+fn fsr_selected() -> &'static AtomicU8 {
+    static AT: OnceLock<AtomicU8> = OnceLock::new();
+    AT.get_or_init(|| AtomicU8::new(fsr_launched()))
+}
+
+/// F7: Balanced, then Quality, then Performance; saved for the next launch.
+fn cycle_fsr() {
+    if fsr_launched() == 0 {
+        tracing::info!("F7: FSR 4K is off for this run (VICTORY_FSR_4K); no preset to change");
+        return;
+    }
+    let next = match fsr_selected().load(Ordering::Relaxed) {
+        2 => 1,
+        1 => 3,
+        _ => 2,
+    };
+    fsr_selected().store(next, Ordering::Relaxed);
+    let name = FSR_FILE_NAMES[usize::from(next)];
+    match std::env::var_os("VICTORY_FSR_FILE") {
+        Some(file) => match std::fs::write(&file, name) {
+            Ok(()) => tracing::info!(
+                "F7: FSR {} saved to {}; restart to apply",
+                FSR_NAMES[usize::from(next)],
+                std::path::Path::new(&file).display()
+            ),
+            Err(error) => tracing::warn!("F7: saving FSR preset {name}: {error}"),
+        },
+        None => tracing::warn!("F7: FSR {name} chosen, but no VICTORY_FSR_FILE to save it to"),
+    }
+}
+
+/// The FSR preset label for the window title: the preset this run renders
+/// with and, once F7 picked another, that one (which needs a restart: the
+/// preset is patched into the title's image when it is loaded). Empty with
+/// FSR 4K off.
+pub(crate) fn fsr_title_tag() -> String {
+    let (launched, selected) = (fsr_launched(), fsr_selected().load(Ordering::Relaxed));
+    match (launched, selected) {
+        (0, _) => String::new(),
+        (l, s) if l == s => FSR_NAMES[usize::from(l)].to_owned(),
+        (l, s) => format!(
+            "{} (F7 next launch: {}, restart to apply)",
+            FSR_NAMES[usize::from(l)],
+            FSR_NAMES[usize::from(s)]
+        ),
+    }
 }
 
 /// Seven rows of five dots, the leftmost the highest bit.
@@ -484,6 +583,8 @@ struct Snapshot {
     sys_ram_total_gb: f64,
     sys_commit_gb: f64,
     history_ms: Vec<f32>,
+    /// F7 changed the preset a moment ago.
+    fsr_fresh: bool,
 }
 
 fn gib(bytes: u64) -> f64 {
@@ -655,6 +756,25 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     );
     c.text_sep(val_x, 328, 2, WHITE, &trunc(&ram_line, max_chars));
 
+    // FSR (F7 picks the next launch's preset)
+    c.text(14, 348, 2, LABEL, "FSR");
+    let (launched, selected) = (fsr_launched(), fsr_selected().load(Ordering::Relaxed));
+    let pending = selected != launched;
+    let mut fsr_line = format!("{} {}", FSR_NAMES[usize::from(selected)], FSR_SIZES[usize::from(selected)]);
+    if pending {
+        fsr_line.push_str(" | RESTART");
+    } else if launched != 0 {
+        fsr_line.push_str(" > 4K");
+    }
+    let fsr_color = if s.fsr_fresh {
+        YELLOW
+    } else if pending {
+        ORANGE
+    } else {
+        WHITE
+    };
+    c.text_sep(val_x, 348, 2, fsr_color, &trunc(fsr_line.trim_end(), max_chars));
+
     c
 }
 
@@ -731,9 +851,19 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    /// When F7 was last pressed.
+    toast: Option<Instant>,
 }
 
 impl Panel {
+    fn toasting(&self) -> bool {
+        self.toast.is_some_and(|at| at.elapsed() < TOAST)
+    }
+
+    fn visible(&self) -> bool {
+        shown().load(Ordering::Relaxed) || self.toasting()
+    }
+
     pub(super) fn new() -> Panel {
         let now = Instant::now();
         Panel {
@@ -750,16 +880,27 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            toast: None,
         }
     }
 
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
-        if pressed() {
+        if pressed(VK_F8) {
             shown().fetch_xor(true, Ordering::Relaxed);
         }
-        if !shown().load(Ordering::Relaxed) {
+        if pressed(VK_F7) {
+            cycle_fsr();
+            if fsr_launched() != 0 {
+                self.toast = Some(Instant::now());
+                if let Some(snap) = &mut self.snap {
+                    snap.fsr_fresh = true;
+                }
+                self.changed = true;
+            }
+        }
+        if !self.visible() {
             self.frames = 0;
             return;
         }
@@ -848,6 +989,7 @@ impl Panel {
             sys_ram_total_gb: gib(sys_total),
             sys_commit_gb: gib(sys_commit),
             history_ms: self.history.iter().copied().collect(),
+            fsr_fresh: self.toasting(),
         });
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
@@ -865,7 +1007,7 @@ impl Panel {
         format: DXGI_FORMAT,
     ) {
         self.last_size = (width, height);
-        if !shown().load(Ordering::Relaxed) || self.failed {
+        if !self.visible() || self.failed {
             return;
         }
         let Some(snap) = self.snap.as_ref() else {
@@ -1026,6 +1168,7 @@ mod tests {
             sys_ram_total_gb: 61.4,
             sys_commit_gb: 48.0,
             history_ms: vec![28.0, 31.0, 85.0, 32.0],
+            fsr_fresh: false,
         };
         let canvas = paint_hud(&snap);
         for scale in [1u32, 2] {

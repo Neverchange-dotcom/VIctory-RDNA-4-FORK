@@ -644,7 +644,19 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit_with_retries(container, &p, &program, &s, &i, &r) {
+                    // A panic of the emitter is one more failure (the run's own
+                    // translation turns it into one too, `shader_cache`).
+                    let emitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        emit::emit_with_retries(container, &p, &program, &s, &i, &r)
+                    }))
+                    .unwrap_or_else(|_| {
+                        emit::reset_after_panic();
+                        Err(ShaderError::Unsupported {
+                            offset: 0,
+                            what: "a panic of the emitter",
+                        })
+                    });
+                    match emitted {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;
@@ -882,15 +894,13 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
             }
         };
         // Heaps hold dynamic resources, which no used entry lists; code
-        // tables are no root parameter.
+        // tables and title memory by address (`resource::MEMORY`) are no
+        // root parameter.
         if let Some(a) = a
-            && a.param != resource::CODE
-            && !matches!(
-                p.layout[a.param].root,
-                RootType::ResourceHeap | RootType::SamplerHeap
-            )
+            && let Some(param) = p.layout.get(a.param)
+            && !matches!(param.root, RootType::ResourceHeap | RootType::SamplerHeap)
         {
-            traced.insert(p.layout[a.param].user_data);
+            traced.insert(param.user_data);
         }
     }
     // Root constants are listed as a CBV, read straight from the SGPRs.

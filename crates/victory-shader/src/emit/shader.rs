@@ -214,6 +214,14 @@ pub fn constants_raw() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Whether a size query reads its view from the heap through a handle of its own
+/// (`bitcode::Module::own_size_query_handles`): unless `VICTORY_SIZE_HANDLE=0`. Part of the
+/// translation: the shader cache keys on the switch.
+fn size_handle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_SIZE_HANDLE").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]
@@ -596,6 +604,13 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+        }
+        // A size query reads its view through a handle of its own, from the
+        // first lane's index (AMD's compiler crashes on some programs
+        // otherwise), after the clean-up so that it does not merge the
+        // handle back; the first-lane read is a wave operation.
+        if size_handle() && self.m.own_size_query_handles() > 0 {
+            self.flags |= flags::WAVE_OPS;
         }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views

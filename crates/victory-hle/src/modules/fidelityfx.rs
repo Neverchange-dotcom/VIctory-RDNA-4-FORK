@@ -29,6 +29,8 @@ use windows::core::Interface;
 
 use crate::{HleModule, hle_export};
 
+mod framegen;
+
 /// The PC build's upscaler, which has the five functions itself.
 const DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
 
@@ -244,6 +246,13 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
         );
     }
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
+    // `VICTORY_FRAMEGEN=1`: frames generated between the title's, from the
+    // upscaler's inputs (`framegen`).
+    if framegen::wanted()
+        && let Err(e) = framegen::start(dir)
+    {
+        tracing::warn!(error = %e, "FidelityFX frame generation: not started");
+    }
     Ok(())
 }
 
@@ -731,13 +740,37 @@ fn record_dispatch(
         unsafe { t.GetDesc() }.Format.0
     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
     dispatch.list = list.commands().as_raw();
+    sharpen(dispatch);
+    upscaling_stats(dispatch);
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        if framegen::wanted() {
+            framegen::prepare(
+                dispatch.list,
+                output_size,
+                ctx.creation.description.max_render,
+                ctx.creation.description.flags,
+                dispatch.render_size,
+                dispatch.jitter,
+                dispatch.motion_scale,
+                &dispatch.settings,
+                dispatch.resources[1],
+                dispatch.resources[2],
+            );
+        }
         ctx.first_dispatch.call_once(|| {
+            let s = &dispatch.settings;
+            let f = |i: usize| f32::from_bits(s[i]);
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
+                create_flags = format_args!("{:#x}", ctx.creation.description.flags),
+                camera_near = f(5), camera_far = f(6), fov_y = f(7), metres_per_unit = f(8),
+                dispatch_flags = format_args!("{:#x}", s[9]),
+                exposure_texture = !dispatch.resources[3].resource.is_null(),
+                reactive_mask = !dispatch.resources[4].resource.is_null(),
+                transparency_mask = !dispatch.resources[5].resource.is_null(),
                 "FidelityFX 4 recorded the title's temporal dispatch");
         });
     } else {
@@ -748,6 +781,84 @@ fn record_dispatch(
         );
     }
     code
+}
+
+/// The dispatch's settings after the sizes, as the SDK lays them out
+/// (`ffxDispatchDescUpscale`): sharpening on (a bool in the first byte),
+/// sharpness, frame time (ms), pre-exposure, reset (a bool), camera near,
+/// far, vertical field of view, metres per view-space unit, flags.
+const SHARPEN_ON: usize = 0;
+const SHARPNESS: usize = 1;
+const FRAME_TIME: usize = 2;
+const PRE_EXPOSURE: usize = 3;
+const RESET: usize = 4;
+
+/// `VICTORY_FSR_SHARPNESS=<0..1>`: the upscaler's own sharpening (RCAS) on at
+/// that strength whatever the title asks; unset or out of range, the title's
+/// choice stands. The console title upscales to 4K with its sharpening
+/// settings for a TV at a distance; on a monitor the balanced preset's 1270
+/// lines can look soft, and this is the cheap way to firm it up.
+fn sharpen(dispatch: &mut DispatchUpscale) {
+    static FORCED: OnceLock<Option<f32>> = OnceLock::new();
+    let forced = *FORCED.get_or_init(|| {
+        let v = std::env::var("VICTORY_FSR_SHARPNESS").ok()?.trim().parse::<f32>().ok()?;
+        let v = (0.0..=1.0).contains(&v).then_some(v)?;
+        tracing::info!(sharpness = v, "FidelityFX: the upscaler's sharpening is on at this strength (VICTORY_FSR_SHARPNESS)");
+        Some(v)
+    });
+    if let Some(v) = forced {
+        dispatch.settings[SHARPEN_ON] = 1;
+        dispatch.settings[SHARPNESS] = v.to_bits();
+    }
+}
+
+/// Every 1,800 upscalings (a minute at 30 fps): what the title asked of
+/// them, so a soft or smeared picture can be told from a missing jitter, a
+/// reset every frame, or sharpening off.
+fn upscaling_stats(dispatch: &DispatchUpscale) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const EVERY: u64 = 1800;
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static STILL: AtomicU64 = AtomicU64::new(0);
+    static SHARP: AtomicU64 = AtomicU64::new(0);
+    static RESETS: AtomicU64 = AtomicU64::new(0);
+    static PHASES: Mutex<Vec<[u32; 2]>> = Mutex::new(Vec::new());
+    let s = &dispatch.settings;
+    if dispatch.jitter == [0.0, 0.0] {
+        STILL.fetch_add(1, Relaxed);
+    }
+    if s[SHARPEN_ON] & 0xFF != 0 {
+        SHARP.fetch_add(1, Relaxed);
+    }
+    if s[RESET] & 0xFF != 0 {
+        RESETS.fetch_add(1, Relaxed);
+    }
+    {
+        let mut phases = PHASES.lock().unwrap_or_else(|e| e.into_inner());
+        let key = dispatch.jitter.map(f32::to_bits);
+        if phases.len() < 256 && !phases.contains(&key) {
+            phases.push(key);
+        }
+    }
+    let n = SEEN.fetch_add(1, Relaxed) + 1;
+    if n % EVERY != 0 {
+        return;
+    }
+    let phases = std::mem::take(&mut *PHASES.lock().unwrap_or_else(|e| e.into_inner())).len();
+    tracing::info!(
+        upscalings = EVERY,
+        without_jitter = STILL.swap(0, Relaxed),
+        distinct_jitter_offsets = phases,
+        sharpening_on = SHARP.swap(0, Relaxed),
+        sharpness = f32::from_bits(s[SHARPNESS]),
+        resets = RESETS.swap(0, Relaxed),
+        frame_time_ms = f32::from_bits(s[FRAME_TIME]),
+        pre_exposure = f32::from_bits(s[PRE_EXPOSURE]),
+        render = ?dispatch.render_size,
+        output = ?dispatch.upscale_size,
+        motion_vector_scale = ?dispatch.motion_scale,
+        "FidelityFX: the last upscalings as the title asked for them (VICTORY_FSR_SHARPNESS forces sharpening)"
+    );
 }
 
 pub(crate) fn module() -> HleModule {

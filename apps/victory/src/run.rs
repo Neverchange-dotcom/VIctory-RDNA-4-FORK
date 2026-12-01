@@ -57,7 +57,30 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
-    let fsr = fsr_4k::FsrPreset::requested()?;
+    if matches!(console, Console::SeriesS) {
+        // Read by the loader's output-size patch (`resolution::apply_asked`):
+        // the Series S back buffer pool is resized, so its left-over check
+        // goes at 4K too.
+        // SAFETY: no title code has run yet.
+        unsafe { std::env::set_var("VICTORY_SERIES_S_POOL", "1") };
+    }
+    let mut fsr = fsr_4k::FsrPreset::requested()?;
+    if fsr.is_some() {
+        let saved = cfg.data_subdir("settings")?.join("fsr_preset.txt");
+        if let Some(preset) = std::fs::read_to_string(&saved)
+            .ok()
+            .and_then(|name| fsr_4k::FsrPreset::from_name(&name.trim().to_ascii_lowercase()))
+        {
+            println!("fsr preset     {} (saved in {})", preset.name(), saved.display());
+            fsr = Some(preset);
+        }
+        // SAFETY: Windows supports setting the environment across threads.
+        // No title code has run yet.
+        unsafe {
+            std::env::set_var("VICTORY_FSR_4K", fsr.map_or("0", |p| p.name()));
+            std::env::set_var("VICTORY_FSR_FILE", &saved);
+        }
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -84,6 +107,20 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
+        // Series S upscales with FidelityFX itself: its own Xbox FSR 4 is
+        // fixed to a 1920x1080 output ("maxUpscaleSize must be 1920x1080")
+        // and at another output size makes no context, and the title then
+        // divides by its jitter phase count, 0 (+0x28f03e8, run SS7). With
+        // the PC upscaler's folder configured, the title's calls go to it
+        // (and frame generation can run), as in the FSR 4K mode.
+        if matches!(console, Console::SeriesS)
+            && let Some(dir) = cfg.fidelityfx_dir.as_deref()
+        {
+            // Select the provider before the first lookup builds the import registry.
+            victory_hle::modules::fidelityfx::use_host_dir(dir)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes

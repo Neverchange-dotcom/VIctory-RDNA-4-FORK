@@ -112,15 +112,25 @@ fn air() -> f32 {
     })
 }
 
+/// The most the title's leftover light counts for, as a multiple of the
+/// estimate (`VICTORY_AMBIENT_MOST=<multiple>`, at least 1; unset: 2).
+fn most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v >= 1.0).unwrap_or(2.0)
+    })
+}
+
 /// How the slow mean of the light around follows the frames
 /// (`VICTORY_AMBIENT_SETTLE=<time constant in ms>[,<jump factor>[,<fresh
-/// seconds>]]`; unset: 250,3; 0: 0.04 of the way a frame, as before, which is 25
+/// seconds>]]`; unset: 250,3,2; 0: 0.04 of the way a frame, as before, which is 25
 /// frames: 0.8 s at the console's 30 frames a second, 2-4 s at 7-13). Set,
 /// it is the same share of the way a second whatever the frame rate, and a
 /// change by more than the jump factor (default 3; 0: none) is taken at
-/// once. Fresh seconds (default 0: none): for that long after such a jump
+/// once. Fresh seconds (0: none): for that long after such a jump
 /// the light the title's own resolve left is bounded by the estimate, not
-/// four times it, rising back to four times by the end.
+/// [`most`] times it, rising back to that by the end.
 #[derive(Clone, Copy)]
 struct Settle {
     ms: f32,
@@ -131,9 +141,9 @@ struct Settle {
 fn settle() -> Option<Settle> {
     static SET: OnceLock<Option<Settle>> = OnceLock::new();
     *SET.get_or_init(|| {
-        // Default on (250 ms, jump factor 3: reports/LIGHT-POPIN.md); `0`
+        // Default on (250 ms, jump factor 3: reports/LIGHT-POPIN.md, 2 s fresh); `0`
         // gives the old 0.04 of the way a frame.
-        let set = std::env::var("VICTORY_AMBIENT_SETTLE").unwrap_or_else(|_| "250,3".to_owned());
+        let set = std::env::var("VICTORY_AMBIENT_SETTLE").unwrap_or_else(|_| "250,3,2".to_owned());
         let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok());
         let ms = parts.next().flatten().filter(|v| v.is_finite() && *v > 0.0)?;
         let jump = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(3.0);
@@ -183,11 +193,14 @@ fn frame_ms(role: Role) -> f32 {
     dt
 }
 
-/// Strength and radius of the creases' shade.
+/// Strength and radius of the creases' shade. Off by default (strength 0):
+/// it is worked out from the screen's depth alone, so it changes with the
+/// view, and indoors (walls, furniture, reflections) it darkened and shifted
+/// as the camera moved. `VICTORY_AMBIENT_SHADE=0.3,0.6` turns it back on.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
     *SET.get_or_init(|| {
-        let mut shade = [1.0, 0.6];
+        let mut shade = [0.0, 0.6];
         let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
         for (to, v) in shade.iter_mut().zip(set.split(',')) {
             if let Ok(v) = v.trim().parse() {
@@ -247,11 +260,24 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+// The cells summed by a group of 256 side by side (one thread walking all
+// 2,304 waited for each load in turn, the card standing behind the barrier).
+#define MEAN_THREADS 256
+groupshared float3 partial[MEAN_THREADS];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
-    float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+[numthreads(MEAN_THREADS, 1, 1)]
+void mean(uint thread : SV_GroupIndex) {
+    float3 part = 0;
+    for (uint i = thread; i < CELLS; i += MEAN_THREADS) part += cells[i].rgb;
+    partial[thread] = part;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint half_ = MEAN_THREADS / 2; half_ > 0; half_ >>= 1) {
+        if (thread < half_) partial[thread] += partial[thread + half_];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (thread != 0) return;
+    float3 sum = partial[0];
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     // (`jump` > 0: a change of more than that factor either way is
@@ -276,27 +302,43 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+// A group of 64 points (32x2; 160x90 is 5x45 groups) takes the cells 64 at
+// a time into its shared memory, each thread one, and every point walks them
+// there: each cell is read from the buffer once a group, not once a point.
+// (Groups of 8x2 left half of every wave of 32 empty.) The same sums in the
+// same order as one cell after the other.
+#define GATHER_X 32
+#define GATHER_Y 2
+#define TILE (GATHER_X * GATHER_Y)
+groupshared float4 tile_at[TILE];
+groupshared float3 tile_light[TILE];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
+[numthreads(GATHER_X, GATHER_Y, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint thread : SV_GroupIndex) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint base = 0; base < CELLS; base += TILE) {
+        tile_at[thread] = cells[CELLS + 1 + base + thread];
+        tile_light[thread] = cells[base + thread].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint k = 0; k < TILE; k++) {
+            float4 c = tile_at[k];
+            float3 L = tile_light[k];
+            float3 d = c.xyz - p;
+            float dd = dot(d, d);
+            float w = c.w / (dd + r2);
+            float3 dir = d / sqrt(dd + 0.25 * r2);
+            whole += w;
+            toward += w * dir;
+            light += w * L;
+            red += w * L.r * dir;
+            green += w * L.g * dir;
+            blue += w * L.b * dir;
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
     whole = max(whole, 1e-6);
     light /= whole;
@@ -570,7 +612,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.size[0];
     words[7] = views.size[1];
     words[8] = follow(role).to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = most().to_bits();
     words[10] = air().to_bits();
     words[11] = u32::from(crate::lightprobe::on());
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
@@ -604,7 +646,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    // 160x90 points in groups of 32x2.
+                    run(&pass.gather, 5, 45, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }

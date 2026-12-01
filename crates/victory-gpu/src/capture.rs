@@ -150,9 +150,18 @@ pub(crate) fn wanted(n: u64) -> bool {
     // In the world: every 8th frame's picture, a timeline of the opening
     // cutscene (its shots do not fall on the same frame numbers from run to
     // run, so single frames cannot be compared between runs).
+    // (`VICTORY_CAPTURE_WORLD=listed`: in the world only the frames listed,
+    // [`listed`]; a capture holds up its frame, and every eighth frame's
+    // made the frame times of a measuring run useless.)
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
-    let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
+    let in_world = world_on() && !world_listed_only() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+}
+
+/// `VICTORY_CAPTURE_WORLD=listed`: no picture every eighth frame of the world.
+fn world_listed_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CAPTURE_WORLD").is_ok_and(|v| v == "listed"))
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.

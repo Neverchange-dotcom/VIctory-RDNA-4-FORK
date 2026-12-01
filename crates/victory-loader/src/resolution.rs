@@ -144,6 +144,84 @@ pub const POOL_CHECK: Site = Site {
     bytes: &[0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01, 0xcc], // cmp rax, 1FFFFFh ; jbe +1 ; int3
 };
 
+/// +0x247ad45: the back buffers' pool size, `mov eax, 5200000h` (82 MB) on
+/// Series S, kept in `ecx` (64 MB) on Series X (`cmovne` picks). Sized for
+/// the Series S profile's 1080p output: at 2560x1440 its back buffers run
+/// past the pool's end and the pool's allocator (+0x56a2a60) stops on its
+/// `int3` (+0x56a2afd) at system init (run SS3).
+pub const POOL_SIZE: Site = Site {
+    at: 0x247ad45,
+    what: "back buffer pool's size on Series S",
+    bytes: &[0xb8, 0x00, 0x00, 0x20, 0x05], // mov eax, 5200000h
+};
+
+/// What goes at [`POOL_SIZE`] for an output of `w` by `h`: the 82 MB scaled
+/// by the output's area against 1920x1080, with a quarter more, in whole
+/// MiB.
+pub fn pool_size_code(w: u32, h: u32) -> Vec<u8> {
+    let area = f64::from(w) * f64::from(h) / (1920.0 * 1080.0);
+    let mib = (82.0 * area.max(1.0) * 1.25).ceil() as u32;
+    let mut c = vec![0xb8];
+    c.extend_from_slice(&(mib << 20).to_le_bytes());
+    c
+}
+
+/// +0x2479690 sets the graphics memory arenas' sizes by the device type
+/// (Series X / Series S): 1855 / 1029 MB, 246 / 96, 64 / 16 (two), 200 /
+/// 100, and 6236 / 3977 MB in all, a `cmovne` each picking Series S's.
+/// Sized for Series S's 1080p: at 2560x1440 a 2 MB allocation found no room
+/// and the title stopped on its `int3` (+0x2219650, run SS4). With a larger
+/// output on Series S the `cmovne`s become `nop`s: Series X's sizes, the
+/// rest of the Series S profile as it is.
+pub const ARENAS: [Site; 6] = [
+    // +0x1d488a0: a reservation's size in 64 KiB pages, 0x2c60 (710 MB) /
+    // 0x1290 (297 MB); checked at +0x2473e83 (`int3` at +0x2473e88 when
+    // 373 MB were asked at 2560x1440, run SS6).
+    Site { at: 0x1d488b6, what: "graphics reservation size (Series S: 297 MB)", bytes: &[0x48, 0x0f, 0x45, 0xf0] },
+    Site { at: 0x24796c6, what: "graphics arena size (Series S: 1029 MB)", bytes: &[0x48, 0x0f, 0x45, 0xc8] },
+    Site { at: 0x24796cf, what: "graphics arena size (Series S: 16 MB)", bytes: &[0x4d, 0x0f, 0x45, 0xd1] },
+    Site { at: 0x24796d9, what: "graphics arena size (Series S: 96 MB)", bytes: &[0x48, 0x0f, 0x45, 0xd0] },
+    Site { at: 0x24796e2, what: "graphics arenas in all (Series S: 3977 MB)", bytes: &[0x4d, 0x0f, 0x45, 0xd9] },
+    Site { at: 0x24796e6, what: "graphics arena size (Series S: 100 MB)", bytes: &[0x4c, 0x0f, 0x45, 0xc0] },
+];
+
+/// +0x1e1ced0 copies the nine memory arenas' sizes (+0x1e1d091 makes them)
+/// from a table of two rows (+0x6186250), picked by `xor al, 1` on the
+/// device type: Series S's row 0, Series X's row 1. Series S's arena of
+/// +0x71c2808 had no room for a 2 MB allocation at 2560x1440 (run SS5).
+/// `mov al, 1` takes Series X's row (and skips Series S's adjustment of it).
+pub const ARENA_ROW: Site = Site {
+    at: 0x1e1ced9,
+    what: "memory arenas' sizes row",
+    bytes: &[0x34, 0x01], // xor al, 1
+};
+
+/// +0x2216bf0 returns a Series S only arena's size (220 MB; 0 on Series X).
+pub const S_ARENA: Site = Site {
+    at: 0x2216bfd,
+    what: "Series S only arena's size",
+    bytes: &[0xb8, 0x00, 0x00, 0xc0, 0x0d], // mov eax, 0DC00000h
+};
+
+/// What goes at [`S_ARENA`]: the 220 MB scaled as [`pool_size_code`] does.
+pub fn s_arena_code(w: u32, h: u32) -> Vec<u8> {
+    let area = f64::from(w) * f64::from(h) / (1920.0 * 1080.0);
+    let mib = (220.0 * area.max(1.0) * 1.25).ceil() as u32;
+    let mut c = vec![0xb8];
+    c.extend_from_slice(&(mib << 20).to_le_bytes());
+    c
+}
+
+/// Two streaming budgets the title picks by the device type
+/// (`VICTORY_SERIES_S_STREAMING=x`: Series X's on Series S): +0x325e7da,
+/// 500 / 250 MB (read at +0xbfb46b), and +0x5b5251f, 30 MB and 0x1e / 10 MB
+/// and 0x18 (read at +0x1d6bdbc). Their `cmovne`s become `nop`s.
+pub const STREAMING: [(Site, &[u8]); 3] = [
+    (Site { at: 0x325e7ff, what: "streaming budget (Series S: 250 MB)", bytes: &[0x48, 0x0f, 0x45, 0xc8] }, &[0x0f, 0x1f, 0x40, 0x00]),
+    (Site { at: 0x5b52535, what: "streaming count (Series S: 0x18)", bytes: &[0x0f, 0x45, 0xc8] }, &[0x0f, 0x1f, 0x00]),
+    (Site { at: 0x5b5253d, what: "streaming budget (Series S: 10 MB)", bytes: &[0x0f, 0x45, 0xd0] }, &[0x0f, 0x1f, 0x00]),
+];
+
 /// What goes at [`POOL_CHECK`]: `jmp +1` in place of `jbe +1`.
 pub fn pool_check_code() -> Vec<u8> {
     let mut c = POOL_CHECK.bytes[..8].to_vec();
@@ -300,8 +378,25 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        if (w, h) != (3840, 2160) {
+        // The Series S pool is made larger for this size (Series X keeps
+        // its 64 MB), so more of it may be left over: the left-over check
+        // is jumped over at every size but Series X's own 4K.
+        asked.push((&POOL_SIZE, pool_size_code(w, h), format!("{w}x{h}")));
+        let series_s = std::env::var_os("VICTORY_SERIES_S_POOL").is_some();
+        if (w, h) != (3840, 2160) || series_s {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+        }
+        if series_s && (w, h) != (1920, 1080) {
+            for site in &ARENAS {
+                asked.push((site, vec![0x0f, 0x1f, 0x40, 0x00], "Series X's".to_string()));
+            }
+            asked.push((&S_ARENA, s_arena_code(w, h), format!("{w}x{h}")));
+            asked.push((&ARENA_ROW, vec![0xb0, 0x01], "Series X's".to_string()));
+        }
+    }
+    if std::env::var("VICTORY_SERIES_S_STREAMING").is_ok_and(|v| v.trim() == "x") {
+        for (site, code) in &STREAMING {
+            asked.push((site, code.to_vec(), "Series X's".to_string()));
         }
     }
     if let Some(s) = asked_render_scale() {

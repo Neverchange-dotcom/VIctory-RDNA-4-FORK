@@ -31,10 +31,11 @@ const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
-/// lists, as before.
-const MOST: u64 = 96 << 20;
-/// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (16 << 20, 64);
+/// lists, as before. Reduced from 512 to keep bursts small.
+const MOST: u64 = 256 << 20;
+/// Bytes and textures of one submission at most. Smaller batches reduce
+/// frame-time spikes and let visible textures through sooner.
+const BATCH: (u64, usize) = (48 << 20, 192);
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -105,7 +106,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     // (`VICTORY_RESIDENCY=1`: less on its way with 32 GiB of RAM or less,
     // none while commit is short.)
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    let most = if crate::residency::limited_host_ram() { 128 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
@@ -181,7 +182,7 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            for n in 0..6 {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
             }
@@ -231,10 +232,13 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            match self.copy(&jobs, value) {
+                Ok(()) => finish(jobs),
+                Err(e) => {
+                    tracing::warn!(error = %e, "uploads ahead did not run");
+                    failed(jobs);
+                }
             }
-            finish(jobs);
         }
     }
 
@@ -322,6 +326,21 @@ fn finish(jobs: Vec<Arc<Job>>) {
         }
     }
     crate::descriptor::host::flip_now();
+}
+
+/// The jobs' copies did not run: nothing is marked uploaded, and each texture
+/// goes back to [`NONE`], so a later asking (here or a list's) uploads it
+/// again. What waited to show it is dropped: it would show an empty texture.
+fn failed(jobs: Vec<Arc<Job>>) {
+    for job in &jobs {
+        job.copy.ahead.store(NONE, Relaxed);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        // (Left `Some`: a late `then` waits for a retry's job, not runs now.)
+        drop(std::mem::replace(&mut *job.then.lock().unwrap_or_else(|e| e.into_inner()), Some(Vec::new())));
+    }
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+    LANDED.notify_all();
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what
