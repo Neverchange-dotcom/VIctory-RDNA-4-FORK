@@ -103,6 +103,8 @@ Every setting the launcher uses is in `scripts\rdna4\Play-RDNA4.ps1`, with a com
 
 A tree of other people's work with more on top; the full history is kept and every commit keeps its author.
 
+- **[Neverchange-dotcom](https://github.com/Neverchange-dotcom)**: this RDNA 4 fork (Series S at 1440p/4K, PC FSR 4 and frame generation on Series S, the shader crash fix, texture re-checks, borderless mode, the profile launcher and the tuning measured on an RX 9060 XT).
+
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors: the loader, runtime services, Direct3D 12 back end and shader recompiler.
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork this line started from.
 - **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**: the ambient light stand-in, pipeline workers, renderer ports.
